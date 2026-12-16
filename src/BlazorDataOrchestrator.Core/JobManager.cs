@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Azure.Data.Tables;
 using Azure.Storage.Blobs;
@@ -32,6 +35,57 @@ namespace BlazorDataOrchestrator.Core
         public int JobInstanceId { get; set; }
     }
 
+    public sealed record JobLogQueryResult(List<JobLogEntry> Entries, IReadOnlyList<int> FailedJobIds);
+
+    internal sealed class NewestLogCollector
+    {
+        private readonly int _capacity;
+        private readonly object _sync = new();
+        private readonly PriorityQueue<JobLogEntry, DateTime> _entries = new();
+
+        public NewestLogCollector(int capacity)
+        {
+            _capacity = Math.Max(0, capacity);
+        }
+
+        public void Add(JobLogEntry entry)
+        {
+            ArgumentNullException.ThrowIfNull(entry);
+
+            lock (_sync)
+            {
+                if (_capacity == 0)
+                {
+                    return;
+                }
+
+                if (_entries.Count < _capacity)
+                {
+                    _entries.Enqueue(entry, entry.Timestamp);
+                    return;
+                }
+
+                if (_entries.TryPeek(out _, out var oldestTimestamp) &&
+                    entry.Timestamp > oldestTimestamp)
+                {
+                    _entries.Dequeue();
+                    _entries.Enqueue(entry, entry.Timestamp);
+                }
+            }
+        }
+
+        public List<JobLogEntry> ToNewestFirstList()
+        {
+            lock (_sync)
+            {
+                return _entries.UnorderedItems
+                    .Select(item => item.Element)
+                    .OrderByDescending(entry => entry.Timestamp)
+                    .ToList();
+            }
+        }
+    }
+
     public class JobManager
     {
         private readonly string _sqlConnectionString;
@@ -45,6 +99,7 @@ namespace BlazorDataOrchestrator.Core
         private readonly TableServiceClient? _tableServiceClient;
         private readonly QueueServiceClient? _queueServiceClient;
         private readonly BlobServiceClient? _blobServiceClient;
+        private readonly Func<string?, int?, CancellationToken, IAsyncEnumerable<TableEntity>> _queryLogEntries;
 
         /// <summary>
         /// Creates a JobManager using raw connection strings. Suitable for local dev with Azurite
@@ -73,6 +128,12 @@ namespace BlazorDataOrchestrator.Core
             _blobServiceClient = blobServiceClient;
             _packageContainerClient = blobServiceClient.GetBlobContainerClient("jobs");
             _packageContainerClient.CreateIfNotExists();
+
+            _queryLogEntries = (filter, maxPerPage, cancellationToken) =>
+                _logTableClient.QueryAsync<TableEntity>(
+                    filter: filter,
+                    maxPerPage: maxPerPage,
+                    cancellationToken: cancellationToken);
         }
 
         /// <summary>
@@ -102,6 +163,28 @@ namespace BlazorDataOrchestrator.Core
             _blobServiceClient = blobServiceClient;
             _packageContainerClient = blobServiceClient.GetBlobContainerClient("jobs");
             _packageContainerClient.CreateIfNotExists();
+
+            _queryLogEntries = (filter, maxPerPage, cancellationToken) =>
+                _logTableClient.QueryAsync<TableEntity>(
+                    filter: filter,
+                    maxPerPage: maxPerPage,
+                    cancellationToken: cancellationToken);
+        }
+
+        internal JobManager(
+            Func<string?, int?, CancellationToken, IAsyncEnumerable<TableEntity>> queryLogEntries)
+        {
+            ArgumentNullException.ThrowIfNull(queryLogEntries);
+
+            _sqlConnectionString = string.Empty;
+            _blobConnectionString = string.Empty;
+            _queueConnectionString = string.Empty;
+            _tableConnectionString = string.Empty;
+            _reserved = new ReservedConnectionStrings(string.Empty, string.Empty, string.Empty, string.Empty);
+            _logTableClient = null!;
+            _jobQueueClient = null!;
+            _packageContainerClient = null!;
+            _queryLogEntries = queryLogEntries;
         }
 
         private ApplicationDbContext CreateDbContext()
@@ -234,37 +317,110 @@ namespace BlazorDataOrchestrator.Core
         /// <param name="jobId">The job ID</param>
         /// <param name="maxResults">Maximum number of results to return (default 500)</param>
         /// <returns>List of log entries sorted by timestamp descending</returns>
-        public async Task<List<JobLogEntry>> GetAllLogsForJobAsync(int jobId, int maxResults = 500)
+        public async Task<List<JobLogEntry>> GetAllLogsForJobAsync(
+            int jobId,
+            int maxResults = 500,
+            CancellationToken cancellationToken = default)
         {
-            var allLogs = new List<JobLogEntry>();
+            var collector = new NewestLogCollector(maxResults);
             try
             {
-                // Query for all partition keys that start with the jobId
-                // This will match {JobId}-0, {JobId}-1, {JobId}-{anyInstanceId}, etc.
-                var queryResults = _logTableClient.QueryAsync<TableEntity>(
-                    filter: $"JobId eq {jobId}",
-                    maxPerPage: maxResults);
+                var queryResults = _queryLogEntries(
+                    BuildJobPartitionRangeFilter(jobId),
+                    null,
+                    cancellationToken);
 
-                await foreach (var entity in queryResults)
+                await foreach (var entity in queryResults.WithCancellation(cancellationToken))
                 {
-                    allLogs.Add(new JobLogEntry
-                    {
-                        PartitionKey = entity.PartitionKey,
-                        RowKey = entity.RowKey,
-                        Action = entity.GetString("Action"),
-                        Details = entity.GetString("Details"),
-                        Level = entity.GetString("Level"),
-                        Timestamp = entity.GetDateTime("Timestamp") ?? DateTime.UtcNow,
-                        JobId = entity.GetInt32("JobId") ?? 0,
-                        JobInstanceId = entity.GetInt32("JobInstanceId") ?? 0
-                    });
+                    collector.Add(MapJobLogEntry(entity));
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
-                // Return empty list on error
+                // Legacy callers rely on storage errors returning the rows collected so far.
             }
-            return allLogs.OrderByDescending(l => l.Timestamp).Take(maxResults).ToList();
+
+            return collector.ToNewestFirstList();
+        }
+
+        /// <summary>
+        /// Gets the newest log entry for a single job instance.
+        /// </summary>
+        public async Task<JobLogEntry?> GetLatestLogForJobInstanceAsync(
+            int jobId,
+            int jobInstanceId,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var collector = new NewestLogCollector(1);
+            var queryResults = _queryLogEntries(
+                $"PartitionKey eq '{jobId}-{jobInstanceId}'",
+                1000,
+                cancellationToken);
+
+            await foreach (var entity in queryResults.WithCancellation(cancellationToken))
+            {
+                collector.Add(MapJobLogEntry(entity));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return collector.ToNewestFirstList().FirstOrDefault();
+        }
+
+        /// <summary>
+        /// Gets the newest logs for a set of jobs since the specified UTC timestamp.
+        /// </summary>
+        public async Task<JobLogQueryResult> GetLogsForJobsAsync(
+            IReadOnlyCollection<int> jobIds,
+            DateTime sinceUtc,
+            int maxResults = 500,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(jobIds);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var distinctJobIds = jobIds.Distinct().ToList();
+            var collector = new NewestLogCollector(maxResults);
+            var failedJobIds = new ConcurrentDictionary<int, byte>();
+            var timestamp = sinceUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+            var options = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 4,
+                CancellationToken = cancellationToken
+            };
+
+            await Parallel.ForEachAsync(distinctJobIds, options, async (jobId, token) =>
+            {
+                try
+                {
+                    var filter = $"{BuildJobPartitionRangeFilter(jobId)} and Timestamp ge datetime'{timestamp}'";
+                    var queryResults = _queryLogEntries(filter, null, token);
+
+                    await foreach (var entity in queryResults.WithCancellation(token))
+                    {
+                        collector.Add(MapJobLogEntry(entity));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    token.ThrowIfCancellationRequested();
+                    failedJobIds.TryAdd(jobId, 0);
+                }
+            });
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return new JobLogQueryResult(
+                collector.ToNewestFirstList(),
+                distinctJobIds.Where(failedJobIds.ContainsKey).ToList());
         }
 
         /// <summary>
@@ -275,6 +431,22 @@ namespace BlazorDataOrchestrator.Core
             var logs = await GetAllLogsForJobAsync(jobId, 1);
             return logs.FirstOrDefault();
         }
+
+        internal static string BuildJobPartitionRangeFilter(int jobId) =>
+            $"PartitionKey ge '{jobId}-' and PartitionKey lt '{jobId}.'";
+
+        private static JobLogEntry MapJobLogEntry(TableEntity entity) =>
+            new()
+            {
+                PartitionKey = entity.PartitionKey,
+                RowKey = entity.RowKey,
+                Action = entity.GetString("Action"),
+                Details = entity.GetString("Details"),
+                Level = entity.GetString("Level"),
+                Timestamp = entity.GetDateTime("Timestamp") ?? DateTime.UtcNow,
+                JobId = entity.GetInt32("JobId") ?? 0,
+                JobInstanceId = entity.GetInt32("JobInstanceId") ?? 0
+            };
 
         /// <summary>
         /// Gets recent log entries across all jobs for the "All Logs" tab.

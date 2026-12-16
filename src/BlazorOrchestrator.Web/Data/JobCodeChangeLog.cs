@@ -23,6 +23,8 @@ public partial class JobCodeChangeLog
 
     public string SnapshotRowKey { get; set; }
 
+    public bool HasSnapshot { get; set; } = true;
+
     public string Summary { get; set; }
 
     public int LinesAdded { get; set; }

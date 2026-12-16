@@ -1068,7 +1068,15 @@ else
         try
         {
             var downloadUrl = $"/api/job-package/{jobId}/download";
-            await JSRuntime.InvokeVoidAsync("open", downloadUrl, "_blank");
+            var result = await JSRuntime.InvokeAsync<BrowserDownloadResult>(
+                "downloadFileFromUrl", downloadUrl, $"job-{jobId}.nupkg");
+            if (!result.Ok)
+            {
+                NotificationService.Notify(
+                    NotificationSeverity.Error,
+                    "Error",
+                    $"Failed to download package (HTTP {result.Status}).");
+            }
         }
         catch (Exception ex)
         {

@@ -327,7 +327,7 @@ Content-Type: application/json
                         <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.5rem">
                             <RadzenLabel Text="Mode:" Style="font-weight: 500;" />
                             <RadzenSelectBar @bind-Value="@codeEditMode" TValue="CodeEditMode" Size="ButtonSize.Small"
-                                             Change="@OnEditModeChanged">
+                                             Change="@OnEditModeChanged" Disabled="@IsUploading">
                                 <Items>
                                     <RadzenSelectBarItem Text="Editor" Value="CodeEditMode.Editor" />
                                     <RadzenSelectBarItem Text="Upload" Value="CodeEditMode.Upload" />
@@ -503,7 +503,7 @@ Content-Type: application/json
                                                     </RadzenStack>
                                                 </RadzenStack>
                                                 <RadzenStack Orientation="Orientation.Horizontal" Gap="0.25rem">
-                                                    @if (!string.IsNullOrEmpty(change.SnapshotRowKey))
+                                                    @if (change.HasSnapshot && !string.IsNullOrEmpty(change.SnapshotRowKey))
                                                     {
                                                         <RadzenButton Text="View" Icon="visibility" Size="ButtonSize.ExtraSmall"
                                                                       ButtonStyle="ButtonStyle.Info" Variant="Variant.Text"
@@ -669,6 +669,7 @@ Content-Type: application/json
     // Extended Code Editor State for package file extraction
     private JobCodeModel? loadedCodeModel;
     private bool hasLoadedPackageFiles = false;
+    private bool hasLoadedEditorThisSession = false;
     private string? previousSelectedFile;
     private bool isExtractingPackageFiles = false;
 
@@ -1136,22 +1137,38 @@ Content-Type: application/json
 
     private async Task OnFileSelected(InputFileChangeEventArgs e)
     {
+        if (IsUploading || e.File == null) return;
+
         SelectedFile = e.File;
-        if (SelectedFile != null)
-        {
-            await UploadCodeFile();
-        }
+        await UploadCodeFile();
     }
 
     private async Task UploadCodeFile()
     {
-        if (SelectedFile == null || Job == null || !EnsureAdmin()) return;
+        if (SelectedFile == null || Job == null || IsUploading || !EnsureAdmin()) return;
 
         IsUploading = true;
         StateHasChanged();
 
         try
         {
+            if (hasLoadedEditorThisSession)
+            {
+                var confirmed = await DialogService.Confirm(
+                    "The Editor has loaded the current package. Uploading a replacement will reload the Editor with the uploaded package and discard unsaved editor state. Continue?",
+                    "Replace Code Package",
+                    new ConfirmOptions { OkButtonText = "Upload", CancelButtonText = "Cancel" });
+
+                if (confirmed != true)
+                {
+                    SelectedFile = null;
+                    return;
+                }
+            }
+
+            var uploadedFileName = SelectedFile.Name;
+            var previousPackageName = Job.JobCodeFile;
+
             // Read file stream and upload to Azure Blob Storage via JobManager
             using var stream = SelectedFile.OpenReadStream(maxAllowedSize: 100 * 1024 * 1024); // 100MB max
             using var memoryStream = new MemoryStream();
@@ -1178,12 +1195,24 @@ Content-Type: application/json
             memoryStream.Position = 0;
 
             // Upload package using JobManager - this updates Job.JobCodeFile automatically
-            var blobName = await JobManager.UploadJobPackageAsync(JobId, memoryStream, SelectedFile.Name);
+            var blobName = await JobManager.UploadJobPackageAsync(JobId, memoryStream, uploadedFileName);
             
             // Update local job object with the new blob name
             Job.JobCodeFile = blobName;
             hasPackage = true;
-            
+
+            ResetLoadedPackageState();
+
+            var summary = $"Uploaded {uploadedFileName} ({FormatPackageSize(memoryStream.Length)}). Stored as {blobName}.";
+            if (!string.IsNullOrEmpty(previousPackageName))
+            {
+                summary += $" Replaced {previousPackageName}.";
+            }
+
+            await CodeChangeLog.LogPackageEventAsync(
+                JobId, CodeChangeLogService.ChangeTypeUpload, uploadedFileName, summary);
+            changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(JobId);
+
             NotificationService.Notify(NotificationSeverity.Success, "Success", "Code file uploaded successfully.");
             SelectedFile = null;
         }
@@ -1198,6 +1227,15 @@ Content-Type: application/json
         }
     }
 
+    private static string FormatPackageSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024)
+            return $"{bytes / (1024d * 1024):0.##} MB";
+        if (bytes >= 1024)
+            return $"{bytes / 1024d:0.##} KB";
+        return $"{bytes} B";
+    }
+
     private bool IsRunningLocally => new Uri(NavigationManager.BaseUri).IsLoopback;
 
     private async Task DownloadCodePackage()
@@ -1206,9 +1244,17 @@ Content-Type: application/json
 
         try
         {
-            // Open the download URL in a new tab
             var downloadUrl = $"/api/job-package/{JobId}/download";
-            await JSRuntime.InvokeVoidAsync("open", downloadUrl, "_blank");
+            var fileName = Path.GetFileName(Job.JobCodeFile);
+            var result = await JSRuntime.InvokeAsync<BrowserDownloadResult>(
+                "downloadFileFromUrl", downloadUrl, fileName);
+            if (!result.Ok)
+            {
+                NotificationService.Notify(
+                    NotificationSeverity.Error,
+                    "Error",
+                    $"Failed to download package (HTTP {result.Status}).");
+            }
         }
         catch (Exception ex)
         {
@@ -1587,12 +1633,7 @@ Content-Type: application/json
         
         // Reset loaded package state - we're starting fresh with new language
         // Don't reload from package because existing package is for the old language
-        hasLoadedPackageFiles = false;
-        loadedCodeModel = null;
-        codeEditorInitialized = false;
-        
-        // Clear file storage for this job to start fresh
-        FileStorage.ClearFiles(JobId);
+        ResetLoadedPackageState();
         
         // Set default file list based on new language
         if (codeLanguage == "csharp")
@@ -1643,6 +1684,14 @@ Content-Type: application/json
         }
         
         StateHasChanged();
+    }
+
+    private void ResetLoadedPackageState()
+    {
+        hasLoadedPackageFiles = false;
+        loadedCodeModel = null;
+        codeEditorInitialized = false;
+        FileStorage.ClearFiles(JobId);
     }
 
     private async Task OnCodeFileChanged()
@@ -1748,6 +1797,8 @@ Content-Type: application/json
 
         if (codeEditMode == CodeEditMode.Editor)
         {
+            hasLoadedEditorThisSession = true;
+
             // When switching to Editor mode, load package files if available
             await LoadPackageFilesAsync();
             
@@ -2754,7 +2805,7 @@ Content-Type: application/json
 
     private async Task ViewSnapshot(BlazorOrchestrator.Web.Data.Data.JobCodeChangeLog change)
     {
-        if (string.IsNullOrEmpty(change.SnapshotRowKey) || Job == null) return;
+        if (!change.HasSnapshot || string.IsNullOrEmpty(change.SnapshotRowKey) || Job == null) return;
 
         var content = await CodeChangeLog.GetSnapshotContentAsync(Job.Id, change.SnapshotRowKey);
         if (content == null)
@@ -2780,7 +2831,7 @@ Content-Type: application/json
 
     private async Task RestoreSnapshot(BlazorOrchestrator.Web.Data.Data.JobCodeChangeLog change)
     {
-        if (string.IsNullOrEmpty(change.SnapshotRowKey) || Job == null || !EnsureAdmin()) return;
+        if (!change.HasSnapshot || string.IsNullOrEmpty(change.SnapshotRowKey) || Job == null || !EnsureAdmin()) return;
 
         var confirmed = await DialogService.Confirm(
             $"This will replace the current editor content with the version from {change.CreatedDate:yyyy-MM-dd HH:mm:ss} UTC. You can undo this before saving.",
@@ -2842,6 +2893,8 @@ Content-Type: application/json
             "Load" => BadgeStyle.Light,
             "Restore" => BadgeStyle.Secondary,
             "FileEdit" => BadgeStyle.Primary,
+            "Upload" => BadgeStyle.Success,
+            "CommunityImport" => BadgeStyle.Info,
             _ => BadgeStyle.Light
         };
     }

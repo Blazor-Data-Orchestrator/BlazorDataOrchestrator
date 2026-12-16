@@ -9,8 +9,10 @@
 @using Microsoft.AspNetCore.Authorization
 @using Microsoft.AspNetCore.Components.Authorization
 @using Microsoft.EntityFrameworkCore
+@implements IDisposable
 @attribute [Authorize(Roles = "Admin,ViewOnly")]
 @inject JobService JobService
+@inject JobGroupService JobGroupService
 @inject JobManager JobManager
 @inject TimeDisplayService TimeDisplayService
 @inject DialogService DialogService
@@ -29,7 +31,7 @@
             <RadzenText TextStyle="TextStyle.Body2" Style="margin: 0; color: #6b7280;">View recent activity, upcoming schedules, and execution history for all jobs.</RadzenText>
         </RadzenStack>
         <RadzenButton Icon="refresh" ButtonStyle="ButtonStyle.Light" Variant="Variant.Text"
-                      Style="color: #6b7280;" Click="@RefreshCurrentTab" Disabled="@isLoading" AriaLabel="Refresh" />
+                      Style="color: #6b7280;" Click="@RefreshCurrentTab" Disabled="@IsCurrentTabLoading" AriaLabel="Refresh" />
     </RadzenStack>
 
     @* Tabs *@
@@ -37,7 +39,7 @@
         <Tabs>
             @* ===== Recent Activity Tab ===== *@
             <RadzenTabsItem Text="Recent Activity" Icon="history">
-                @if (isLoading)
+                @if (isLoadingRecent)
                 {
                     <RadzenStack AlignItems="AlignItems.Center" JustifyContent="JustifyContent.Center" Style="min-height: 200px;">
                         <RadzenProgressBarCircular ShowValue="false" Mode="ProgressBarMode.Indeterminate" Size="ProgressBarCircularSize.Medium" />
@@ -87,7 +89,7 @@
 
             @* ===== Upcoming Runs Tab ===== *@
             <RadzenTabsItem Text="Upcoming Runs" Icon="schedule">
-                @if (isLoading)
+                @if (isLoadingUpcoming)
                 {
                     <RadzenStack AlignItems="AlignItems.Center" JustifyContent="JustifyContent.Center" Style="min-height: 200px;">
                         <RadzenProgressBarCircular ShowValue="false" Mode="ProgressBarMode.Indeterminate" Size="ProgressBarCircularSize.Medium" />
@@ -133,7 +135,35 @@
 
             @* ===== All Logs Tab ===== *@
             <RadzenTabsItem Text="All Logs" Icon="list_alt">
-                @if (isLoading)
+                @* Filter bar *@
+                <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.75rem" Wrap="FlexWrap.Wrap" Style="margin-bottom: 1rem;">
+                    <RadzenIcon Icon="filter_list" Style="color: #9ca3af; font-size: 1.1rem;" />
+                    <RadzenDropDown @bind-Value="@selectedLogLevel" Data="@LogLevelOptions"
+                                    Style="min-width: 140px;" Placeholder="All Levels"
+                                    Change="@ApplyLogFilters" AllowClear="true" />
+                    <RadzenDropDown @bind-Value="@selectedLogGroupId" Data="@JobGroupFilterOptions"
+                                    TextProperty="Text" ValueProperty="Value"
+                                    AllowFiltering="true" FilterCaseSensitivity="FilterCaseSensitivity.CaseInsensitive"
+                                    FilterOperator="StringFilterOperator.Contains"
+                                    Style="min-width: 200px;" Placeholder="All Job Groups"
+                                    Change="@OnLogGroupChanged" AllowClear="true" />
+                    <RadzenDropDown @bind-Value="@selectedLogJobId" Data="@JobFilterOptions"
+                                    TextProperty="Text" ValueProperty="Value"
+                                    AllowFiltering="true" FilterCaseSensitivity="FilterCaseSensitivity.CaseInsensitive"
+                                    FilterOperator="StringFilterOperator.Contains"
+                                    Style="min-width: 200px;" Placeholder="All Jobs"
+                                    Change="@OnLogJobChanged" AllowClear="true" />
+                    <RadzenTextBox @bind-Value="@logSearchText" Placeholder="Search messages..." Style="min-width: 200px;"
+                                   Change="@ApplyLogFilters" />
+                    @if (!string.IsNullOrEmpty(selectedLogLevel) || selectedLogGroupId.HasValue ||
+                         selectedLogJobId.HasValue || !string.IsNullOrEmpty(logSearchText))
+                    {
+                        <RadzenButton Text="Clear" ButtonStyle="ButtonStyle.Light" Size="ButtonSize.Small"
+                                      Variant="Variant.Text" Icon="clear" Click="@ClearLogFilters" />
+                    }
+                </RadzenStack>
+
+                @if (isLoadingLogs)
                 {
                     <RadzenStack AlignItems="AlignItems.Center" JustifyContent="JustifyContent.Center" Style="min-height: 200px;">
                         <RadzenProgressBarCircular ShowValue="false" Mode="ProgressBarMode.Indeterminate" Size="ProgressBarCircularSize.Medium" />
@@ -142,25 +172,6 @@
                 }
                 else
                 {
-                    @* Filter bar *@
-                    <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.75rem" Wrap="FlexWrap.Wrap" Style="margin-bottom: 1rem;">
-                        <RadzenIcon Icon="filter_list" Style="color: #9ca3af; font-size: 1.1rem;" />
-                        <RadzenDropDown @bind-Value="@selectedLogLevel" Data="@LogLevelOptions"
-                                        Style="min-width: 140px;" Placeholder="All Levels"
-                                        Change="@ApplyLogFilters" AllowClear="true" />
-                        <RadzenDropDown @bind-Value="@selectedLogJobId" Data="@JobFilterOptions"
-                                        TextProperty="Text" ValueProperty="Value"
-                                        Style="min-width: 200px;" Placeholder="All Jobs"
-                                        Change="@ApplyLogFilters" AllowClear="true" />
-                        <RadzenTextBox @bind-Value="@logSearchText" Placeholder="Search messages..." Style="min-width: 200px;"
-                                       Change="@ApplyLogFilters" />
-                        @if (!string.IsNullOrEmpty(selectedLogLevel) || selectedLogJobId.HasValue || !string.IsNullOrEmpty(logSearchText))
-                        {
-                            <RadzenButton Text="Clear" ButtonStyle="ButtonStyle.Light" Size="ButtonSize.Small"
-                                          Variant="Variant.Text" Icon="clear" Click="@ClearLogFilters" />
-                        }
-                    </RadzenStack>
-
                     @if (!FilteredLogs.Any())
                     {
                         <RadzenStack AlignItems="AlignItems.Center" JustifyContent="JustifyContent.Center" Style="min-height: 200px;">
@@ -174,6 +185,7 @@
                                         AllowPaging="true" PageSize="20" PagerHorizontalAlign="HorizontalAlign.Center"
                                         AllowSorting="true" AllowColumnResize="true" Density="Density.Compact">
                             <Columns>
+                                <RadzenDataGridColumn TItem="LogEntry" Property="JobInstanceId" Title="Instance" Width="90px" TextAlign="TextAlign.Center" />
                                 <RadzenDataGridColumn TItem="LogEntry" Property="Timestamp" Title="Timestamp" Width="170px">
                                     <Template Context="log">
                                         @TimeDisplayService.FormatDateTime(log.Timestamp)
@@ -184,6 +196,7 @@
                                         <RadzenText TextStyle="TextStyle.Body2" Style="font-weight: 500; color: #111827; margin: 0;">@log.JobName</RadzenText>
                                     </Template>
                                 </RadzenDataGridColumn>
+                                <RadzenDataGridColumn TItem="LogEntry" Property="JobGroupNames" Title="Job Group" Width="160px" />
                                 <RadzenDataGridColumn TItem="LogEntry" Property="Level" Title="Level" Width="100px">
                                     <Template Context="log">
                                         <RadzenBadge Text="@log.Level" BadgeStyle="@GetLogBadgeStyle(log.Level)" />
@@ -191,7 +204,6 @@
                                 </RadzenDataGridColumn>
                                 <RadzenDataGridColumn TItem="LogEntry" Property="Action" Title="Action" Width="130px" />
                                 <RadzenDataGridColumn TItem="LogEntry" Property="Message" Title="Message" />
-                                <RadzenDataGridColumn TItem="LogEntry" Property="JobInstanceId" Title="Instance" Width="90px" TextAlign="TextAlign.Center" />
                             </Columns>
                         </RadzenDataGrid>
                     }
@@ -202,8 +214,31 @@
 </RadzenStack>
 
 @code {
-    private bool isLoading = true;
+    private static readonly TimeSpan RecentRenderInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan LatestLogLookupTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan FilteredLogsTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan FilteredLogsWindow = TimeSpan.FromDays(7);
+    private const int FilteredLogsCap = 500;
+
+    private readonly SemaphoreSlim _dbGate = new(1, 1);
+    private readonly object _recentRenderSync = new();
+    private CancellationTokenSource? _recentRequest;
+    private CancellationTokenSource? _upcomingRequest;
+    private CancellationTokenSource? _logsRequest;
+    private DateTime _lastRecentRenderUtc = DateTime.MinValue;
+    private bool _disposed;
+    private bool _reloadUpcomingAfterDialog;
+    private bool isLoadingRecent = true;
+    private bool isLoadingUpcoming;
+    private bool isLoadingLogs;
     private int selectedTabIndex = 0;
+    private bool IsCurrentTabLoading => selectedTabIndex switch
+    {
+        0 => isLoadingRecent,
+        1 => isLoadingUpcoming,
+        2 => isLoadingLogs,
+        _ => false
+    };
 
     // Recent Activity tab
     private List<JobActivitySummary> RecentActivity { get; set; } = new();
@@ -215,13 +250,17 @@
     private List<LogEntry> AllLogs { get; set; } = new();
     private List<LogEntry> FilteredLogs { get; set; } = new();
     private string? selectedLogLevel;
+    private int? selectedLogGroupId;
     private int? selectedLogJobId;
     private string? logSearchText;
     private List<string> LogLevelOptions = new() { "Info", "Warning", "Error", "Success" };
-    private List<FilterOption> JobFilterOptions { get; set; } = new();
+    private List<LogFilterOption> JobGroupFilterOptions { get; set; } = new();
+    private List<LogFilterOption> JobFilterOptions { get; set; } = new();
 
     // Job name lookup cache
     private Dictionary<int, string> _jobNameMap = new();
+    private Dictionary<int, IReadOnlyList<int>> _groupIdsByJob = new();
+    private Dictionary<int, IReadOnlyList<string>> _groupNamesByJob = new();
 
     protected override async Task OnInitializedAsync()
     {
@@ -258,11 +297,13 @@
     // ===== Recent Activity =====
     private async Task LoadRecentActivityAsync()
     {
-        isLoading = true;
+        var request = BeginRequest(ref _recentRequest);
+        var token = request.Token;
+        isLoadingRecent = true;
+
         try
         {
-            var jobs = await JobService.GetJobsWithLatestInstanceAsync();
-            _jobNameMap = jobs.ToDictionary(j => j.Id, j => j.JobName ?? "Unnamed Job");
+            var jobs = await ExecuteDbCallAsync(JobService.GetJobsWithLatestInstanceAsync, token);
             var summaries = new List<JobActivitySummary>();
 
             foreach (var job in jobs)
@@ -289,19 +330,6 @@
                     duration = FormatDuration(diff);
                 }
 
-                // Get latest log message (best-effort, don't block on failure)
-                string latestMessage = "-";
-                try
-                {
-                    var latestLog = await JobManager.GetLatestLogForJobAsync(job.Id);
-                    if (latestLog != null)
-                    {
-                        var msg = $"[{latestLog.Action}] {latestLog.Details}";
-                        latestMessage = msg.Length > 80 ? msg[..77] + "..." : msg;
-                    }
-                }
-                catch { }
-
                 summaries.Add(new JobActivitySummary
                 {
                     JobId = job.Id,
@@ -309,31 +337,125 @@
                     Status = status,
                     LastRun = lastRun,
                     Duration = duration,
-                    LatestMessage = latestMessage,
+                    LatestMessage = "Loading…",
+                    LatestInstanceId = latestInstance?.Id,
                     HasError = job.JobInError,
                     IsRunning = job.JobInProcess
                 });
             }
 
-            RecentActivity = summaries;
+            await InvokeAsync(() =>
+            {
+                if (!OwnsRequest(ref _recentRequest, request, token))
+                    return;
+
+                _jobNameMap = jobs.ToDictionary(j => j.Id, j => j.JobName ?? "Unnamed Job");
+                RecentActivity = summaries;
+                isLoadingRecent = false;
+                lock (_recentRenderSync)
+                {
+                    _lastRecentRenderUtc = DateTime.UtcNow;
+                }
+                StateHasChanged();
+            });
+
+            if (!OwnsRequest(ref _recentRequest, request, token))
+                return;
+
+            await Parallel.ForEachAsync(
+                summaries,
+                new ParallelOptions
+                {
+                    CancellationToken = token,
+                    MaxDegreeOfParallelism = 4
+                },
+                async (summary, cancellationToken) =>
+                {
+                    if (!summary.LatestInstanceId.HasValue)
+                    {
+                        await PublishLatestMessageAsync(request, token, summary, "-");
+                        return;
+                    }
+
+                    string message;
+                    using var lookupTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    lookupTimeout.CancelAfter(LatestLogLookupTimeout);
+
+                    try
+                    {
+                        var latestLog = await JobManager.GetLatestLogForJobInstanceAsync(
+                            summary.JobId,
+                            summary.LatestInstanceId.Value,
+                            lookupTimeout.Token);
+
+                        if (latestLog is null)
+                        {
+                            message = "-";
+                        }
+                        else
+                        {
+                            var text = $"[{latestLog.Action}] {latestLog.Details}";
+                            message = text.Length > 80 ? text[..77] + "..." : text;
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        message = "Unavailable";
+                    }
+                    catch
+                    {
+                        message = "Unavailable";
+                    }
+
+                    await PublishLatestMessageAsync(request, token, summary, message);
+                });
+
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _recentRequest, request, token))
+                    StateHasChanged();
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || _disposed)
+        {
+            // A newer request or page disposal owns the next state.
         }
         catch (Exception ex)
         {
-            NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load recent activity: {ex.Message}");
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _recentRequest, request, token))
+                    NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load recent activity: {ex.Message}");
+            });
         }
         finally
         {
-            isLoading = false;
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _recentRequest, request, token))
+                {
+                    isLoadingRecent = false;
+                    StateHasChanged();
+                }
+            });
+            CompleteRequest(ref _recentRequest, request);
         }
     }
 
     // ===== Upcoming Runs =====
     private async Task LoadUpcomingRunsAsync()
     {
-        isLoading = true;
+        var request = BeginRequest(ref _upcomingRequest);
+        var token = request.Token;
+        isLoadingUpcoming = true;
+
         try
         {
-            var jobs = await JobService.GetJobsAsync();
+            var jobs = await ExecuteDbCallAsync(() => JobService.GetJobsAsync(), token);
             var upcoming = new List<JobUpcomingRun>();
 
             foreach (var job in jobs)
@@ -372,55 +494,254 @@
                 }
             }
 
-            UpcomingRuns = upcoming;
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _upcomingRequest, request, token))
+                    UpcomingRuns = upcoming;
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || _disposed)
+        {
+            // A newer request or page disposal owns the next state.
         }
         catch (Exception ex)
         {
-            NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load upcoming runs: {ex.Message}");
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _upcomingRequest, request, token))
+                    NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load upcoming runs: {ex.Message}");
+            });
         }
         finally
         {
-            isLoading = false;
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _upcomingRequest, request, token))
+                {
+                    isLoadingUpcoming = false;
+                    StateHasChanged();
+                }
+            });
+            CompleteRequest(ref _upcomingRequest, request);
         }
     }
 
     // ===== All Logs =====
     private async Task LoadAllLogsAsync()
     {
-        isLoading = true;
+        await LoadLogsAsync(loadMetadata: true);
+    }
+
+    private async Task LoadLogsAsync(bool loadMetadata)
+    {
+        var request = BeginRequest(ref _logsRequest);
+        var token = request.Token;
+        isLoadingLogs = true;
+
         try
         {
-            // Ensure job name map is populated
-            if (!_jobNameMap.Any())
+            var jobNames = _jobNameMap.ToDictionary(entry => entry.Key, entry => entry.Value);
+            var groupIdsByJob = _groupIdsByJob.ToDictionary(
+                entry => entry.Key,
+                entry => entry.Value);
+            var groupNamesByJob = _groupNamesByJob.ToDictionary(
+                entry => entry.Key,
+                entry => entry.Value);
+
+            if (loadMetadata || !jobNames.Any() || !JobGroupFilterOptions.Any())
             {
-                var jobs = await JobService.GetJobsAsync();
-                _jobNameMap = jobs.ToDictionary(j => j.Id, j => j.JobName ?? "Unnamed Job");
+                var jobs = await ExecuteDbCallAsync(() => JobService.GetJobsAsync(), token);
+                var groups = await ExecuteDbCallAsync(
+                    () => JobGroupService.GetJobGroupsAsync(),
+                    token);
+                var memberships = await ExecuteDbCallAsync(
+                    () => JobGroupService.GetJobGroupMembershipsAsync(),
+                    token);
+
+                jobNames = jobs.ToDictionary(j => j.Id, j => j.JobName ?? "Unnamed Job");
+                groupIdsByJob = memberships
+                    .GroupBy(membership => membership.JobId)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => (IReadOnlyList<int>)group
+                            .Select(membership => membership.JobGroupId)
+                            .Distinct()
+                            .ToList());
+                groupNamesByJob = memberships
+                    .GroupBy(membership => membership.JobId)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => (IReadOnlyList<string>)group
+                            .Select(membership => membership.JobGroupName)
+                            .ToList());
+
+                await InvokeAsync(() =>
+                {
+                    if (!OwnsRequest(ref _logsRequest, request, token))
+                        return;
+
+                    _jobNameMap = jobNames;
+                    _groupIdsByJob = groupIdsByJob;
+                    _groupNamesByJob = groupNamesByJob;
+                    JobGroupFilterOptions = groups
+                        .Select(group => new LogFilterOption(
+                            group.Id,
+                            group.IsActive
+                                ? group.JobGroupName
+                                : $"{group.JobGroupName} (inactive)"))
+                        .ToList();
+
+                    selectedLogJobId = LogsFilterHelper.KeepJobIfInGroup(
+                        selectedLogJobId,
+                        selectedLogGroupId,
+                        groupIdsByJob);
+                    JobFilterOptions = LogsFilterHelper.JobOptionsForGroup(
+                        selectedLogGroupId,
+                        jobNames,
+                        groupIdsByJob).ToList();
+                });
             }
 
-            JobFilterOptions = _jobNameMap.Select(kv => new FilterOption { Value = kv.Key, Text = kv.Value }).ToList();
+            if (selectedLogJobId.HasValue || selectedLogGroupId.HasValue)
+            {
+                var resolvedJobIds = LogsFilterHelper.ResolveJobIds(
+                    selectedLogJobId,
+                    selectedLogGroupId,
+                    groupIdsByJob);
+
+                if (resolvedJobIds.Count == 0)
+                {
+                    await InvokeAsync(() =>
+                    {
+                        if (!OwnsRequest(ref _logsRequest, request, token))
+                            return;
+
+                        AllLogs = new();
+                        ApplyLogFilters();
+                    });
+                    return;
+                }
+
+                using var queryTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                queryTimeout.CancelAfter(FilteredLogsTimeout);
+
+                try
+                {
+                    var result = await JobManager.GetLogsForJobsAsync(
+                        resolvedJobIds,
+                        DateTime.UtcNow.Subtract(FilteredLogsWindow),
+                        FilteredLogsCap,
+                        queryTimeout.Token);
+
+                    if (result.FailedJobIds.Count == resolvedJobIds.Count)
+                    {
+                        await NotifyLogLoadErrorAsync(
+                            request,
+                            token,
+                            "Failed to load logs for the selected jobs.");
+                        return;
+                    }
+
+                    var filteredLogs = MapLogEntries(
+                        result.Entries,
+                        jobNames,
+                        groupIdsByJob,
+                        groupNamesByJob);
+
+                    await InvokeAsync(() =>
+                    {
+                        if (!OwnsRequest(ref _logsRequest, request, token))
+                            return;
+
+                        AllLogs = filteredLogs;
+                        ApplyLogFilters();
+
+                        if (result.FailedJobIds.Count > 0)
+                        {
+                            NotificationService.Notify(
+                                NotificationSeverity.Warning,
+                                "Warning",
+                                $"Logs for {result.FailedJobIds.Count} job(s) could not be loaded.");
+                        }
+                    });
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    await NotifyLogLoadErrorAsync(
+                        request,
+                        token,
+                        "Timed out while loading logs for the selected jobs.");
+                }
+                catch (Exception ex)
+                {
+                    await NotifyLogLoadErrorAsync(
+                        request,
+                        token,
+                        $"Failed to load logs for the selected jobs: {ex.Message}");
+                }
+
+                return;
+            }
 
             var rawLogs = await JobManager.GetRecentLogsAsync(200);
-            AllLogs = rawLogs.Select(l => new LogEntry
-            {
-                Timestamp = l.Timestamp,
-                JobName = _jobNameMap.TryGetValue(l.JobId, out var name) ? name : $"Job #{l.JobId}",
-                JobId = l.JobId,
-                JobInstanceId = l.JobInstanceId,
-                Level = l.Level ?? "Info",
-                Action = l.Action ?? "",
-                Message = l.Details ?? ""
-            }).ToList();
+            var allLogs = MapLogEntries(rawLogs, jobNames, groupIdsByJob, groupNamesByJob);
 
-            ApplyLogFilters();
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _logsRequest, request, token))
+                {
+                    AllLogs = allLogs;
+                    ApplyLogFilters();
+                }
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || _disposed)
+        {
+            // A newer request or page disposal owns the next state.
         }
         catch (Exception ex)
         {
-            NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load logs: {ex.Message}");
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _logsRequest, request, token))
+                    NotificationService.Notify(NotificationSeverity.Error, "Error", $"Failed to load logs: {ex.Message}");
+            });
         }
         finally
         {
-            isLoading = false;
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _logsRequest, request, token))
+                {
+                    isLoadingLogs = false;
+                    StateHasChanged();
+                }
+            });
+            CompleteRequest(ref _logsRequest, request);
         }
+    }
+
+    private async Task OnLogGroupChanged()
+    {
+        selectedLogJobId = LogsFilterHelper.KeepJobIfInGroup(
+            selectedLogJobId,
+            selectedLogGroupId,
+            _groupIdsByJob);
+        JobFilterOptions = LogsFilterHelper.JobOptionsForGroup(
+            selectedLogGroupId,
+            _jobNameMap,
+            _groupIdsByJob).ToList();
+
+        await LoadLogsAsync(loadMetadata: false);
+    }
+
+    private async Task OnLogJobChanged()
+    {
+        await LoadLogsAsync(loadMetadata: false);
     }
 
     private void ApplyLogFilters()
@@ -441,20 +762,29 @@
         FilteredLogs = filtered.ToList();
     }
 
-    private void ClearLogFilters()
+    private async Task ClearLogFilters()
     {
         selectedLogLevel = null;
+        selectedLogGroupId = null;
         selectedLogJobId = null;
         logSearchText = null;
-        FilteredLogs = AllLogs.ToList();
+        JobFilterOptions = LogsFilterHelper.JobOptionsForGroup(
+            null,
+            _jobNameMap,
+            _groupIdsByJob).ToList();
+
+        await LoadLogsAsync(loadMetadata: false);
     }
 
     // ===== Dialogs =====
     private async Task OpenLogsDialog(int jobId, string jobName)
     {
+        await WaitForDbGateAsync();
         var allLogs = new List<LogDisplayEntry>();
 
-        var instances = await JobService.GetJobInstancesAsync(jobId);
+        var instances = await ExecuteDbCallAsync(
+            () => JobService.GetJobInstancesAsync(jobId),
+            CancellationToken.None);
         var instanceLogs = instances.Select(i => new LogDisplayEntry
         {
             Id = i.Id,
@@ -523,6 +853,9 @@
 
     private async Task OpenScheduleDialog(int jobId, string jobName)
     {
+        await WaitForDbGateAsync();
+        _reloadUpcomingAfterDialog = false;
+
         await DialogService.OpenAsync<JobDetailsDialog>($"Schedule - {jobName}",
             new Dictionary<string, object?>
             {
@@ -530,9 +863,15 @@
                 { "InitialTabIndex", 1 },
                 { "OnClose", EventCallback.Factory.Create(this, () => DialogService.Close()) },
                 { "OnJobDeleted", EventCallback.Factory.Create(this, () => DialogService.Close()) },
-                { "OnJobSaved", EventCallback.Factory.Create(this, async () => { await LoadUpcomingRunsAsync(); }) }
+                { "OnJobSaved", EventCallback.Factory.Create(this, () => _reloadUpcomingAfterDialog = true) }
             },
             new DialogOptions { Width = "950px", CloseDialogOnEsc = false, CloseDialogOnOverlayClick = false });
+
+        if (_reloadUpcomingAfterDialog && !_disposed)
+        {
+            _reloadUpcomingAfterDialog = false;
+            await LoadUpcomingRunsAsync();
+        }
     }
 
     // ===== Helpers =====
@@ -701,6 +1040,7 @@
     private class JobActivitySummary
     {
         public int JobId { get; set; }
+        public int? LatestInstanceId { get; set; }
         public string JobName { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty;
         public string LastRun { get; set; } = string.Empty;
@@ -727,6 +1067,8 @@
         public string JobName { get; set; } = string.Empty;
         public int JobId { get; set; }
         public int JobInstanceId { get; set; }
+        public List<int> JobGroupIds { get; set; } = new();
+        public string JobGroupNames { get; set; } = "—";
         public string Level { get; set; } = string.Empty;
         public string Action { get; set; } = string.Empty;
         public string Message { get; set; } = string.Empty;
@@ -742,9 +1084,178 @@
         public string Source { get; set; } = string.Empty;
     }
 
-    private class FilterOption
+    private static List<LogEntry> MapLogEntries(
+        IEnumerable<JobLogEntry> rawLogs,
+        IReadOnlyDictionary<int, string> jobNames,
+        IReadOnlyDictionary<int, IReadOnlyList<int>> groupIdsByJob,
+        IReadOnlyDictionary<int, IReadOnlyList<string>> groupNamesByJob)
     {
-        public int Value { get; set; }
-        public string Text { get; set; } = string.Empty;
+        return rawLogs.Select(log => new LogEntry
+        {
+            Timestamp = log.Timestamp,
+            JobName = jobNames.TryGetValue(log.JobId, out var name) ? name : $"Job #{log.JobId}",
+            JobId = log.JobId,
+            JobInstanceId = log.JobInstanceId,
+            JobGroupIds = groupIdsByJob.TryGetValue(log.JobId, out var groupIds)
+                ? groupIds.ToList()
+                : new(),
+            JobGroupNames = groupNamesByJob.TryGetValue(log.JobId, out var groupNames)
+                ? LogsFilterHelper.FormatGroupNames(groupNames)
+                : "—",
+            Level = log.Level ?? "Info",
+            Action = log.Action ?? "",
+            Message = log.Details ?? ""
+        }).ToList();
+    }
+
+    private async Task NotifyLogLoadErrorAsync(
+        CancellationTokenSource request,
+        CancellationToken token,
+        string message)
+    {
+        await InvokeAsync(() =>
+        {
+            if (OwnsRequest(ref _logsRequest, request, token))
+                NotificationService.Notify(NotificationSeverity.Error, "Error", message);
+        });
+    }
+
+    private async Task PublishLatestMessageAsync(
+        CancellationTokenSource request,
+        CancellationToken token,
+        JobActivitySummary summary,
+        string message)
+    {
+        await InvokeAsync(() =>
+        {
+            if (OwnsRequest(ref _recentRequest, request, token))
+                summary.LatestMessage = message;
+        });
+
+        bool shouldRender;
+        lock (_recentRenderSync)
+        {
+            var now = DateTime.UtcNow;
+            shouldRender = now - _lastRecentRenderUtc >= RecentRenderInterval;
+            if (shouldRender)
+                _lastRecentRenderUtc = now;
+        }
+
+        if (shouldRender)
+        {
+            await InvokeAsync(() =>
+            {
+                if (OwnsRequest(ref _recentRequest, request, token))
+                    StateHasChanged();
+            });
+        }
+    }
+
+    private async Task<T> ExecuteDbCallAsync<T>(
+        Func<Task<T>> operation,
+        CancellationToken cancellationToken)
+    {
+        await _dbGate.WaitAsync(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = await operation();
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
+        }
+        finally
+        {
+            try
+            {
+                _dbGate.Release();
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+            }
+        }
+    }
+
+    private async Task WaitForDbGateAsync()
+    {
+        await _dbGate.WaitAsync();
+        try
+        {
+            // Acquiring and releasing proves no page-level EF operation is active.
+        }
+        finally
+        {
+            try
+            {
+                _dbGate.Release();
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+            }
+        }
+    }
+
+    private static CancellationTokenSource BeginRequest(ref CancellationTokenSource? requestSlot)
+    {
+        var request = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref requestSlot, request);
+
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        return request;
+    }
+
+    private bool OwnsRequest(
+        ref CancellationTokenSource? requestSlot,
+        CancellationTokenSource request,
+        CancellationToken token)
+    {
+        return !_disposed
+            && ReferenceEquals(Volatile.Read(ref requestSlot), request)
+            && !token.IsCancellationRequested;
+    }
+
+    private static void CompleteRequest(
+        ref CancellationTokenSource? requestSlot,
+        CancellationTokenSource request)
+    {
+        Interlocked.CompareExchange(ref requestSlot, null, request);
+        request.Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        CancelAndDisposeRequest(ref _recentRequest);
+        CancelAndDisposeRequest(ref _upcomingRequest);
+        CancelAndDisposeRequest(ref _logsRequest);
+        _dbGate.Dispose();
+    }
+
+    private static void CancelAndDisposeRequest(ref CancellationTokenSource? requestSlot)
+    {
+        var request = Interlocked.Exchange(ref requestSlot, null);
+        if (request is null)
+            return;
+
+        try
+        {
+            request.Cancel();
+        }
+        finally
+        {
+            request.Dispose();
+        }
     }
 }

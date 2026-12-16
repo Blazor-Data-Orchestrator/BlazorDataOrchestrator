@@ -32,7 +32,7 @@ Click the `Code` tab. The `Code` tab has two modes:
 | Mode | Description |
 |------|-------------|
 | **Editor** | Write and edit code in the Monaco editor |
-| **Upload** | Upload a pre-built `.nupkg` file. Create this file by saving code created with the `Editor` or using the [Visual Studio](https://github.com/Blazor-Data-Orchestrator/BlazorDataOrchestrator/wiki/Visual-Studio) project.  |
+| **Upload** | Upload a pre-built `.nupkg` file. Create this file by saving code created with the `Editor` or using the [Visual Studio](https://github.com/Blazor-Data-Orchestrator/BlazorDataOrchestrator/wiki/Visual-Studio) project. Each upload is recorded in **History** (metadata only). |
 
 ---
 

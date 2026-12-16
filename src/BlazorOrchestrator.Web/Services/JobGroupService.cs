@@ -3,6 +3,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BlazorOrchestrator.Web.Services;
 
+public sealed record JobGroupMembership(int JobId, int JobGroupId, string JobGroupName, bool IsActive);
+
 public class JobGroupService
 {
     private readonly ApplicationDbContext _dbContext;
@@ -46,6 +48,24 @@ public class JobGroupService
         return await _dbContext.JobGroups
             .Where(g => g.IsActive)
             .OrderBy(g => g.JobGroupName)
+            .ToListAsync();
+    }
+
+    /// <summary>
+    /// Gets job-to-group membership data in one projection query.
+    /// </summary>
+    public async Task<List<JobGroupMembership>> GetJobGroupMembershipsAsync()
+    {
+        return await (
+            from membership in _dbContext.JobJobGroups.AsNoTracking()
+            join jobGroup in _dbContext.JobGroups.AsNoTracking()
+                on membership.JobGroupId equals jobGroup.Id
+            orderby jobGroup.JobGroupName, jobGroup.Id
+            select new JobGroupMembership(
+                membership.JobId,
+                membership.JobGroupId,
+                jobGroup.JobGroupName,
+                jobGroup.IsActive))
             .ToListAsync();
     }
 

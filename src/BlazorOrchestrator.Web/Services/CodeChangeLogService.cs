@@ -14,6 +14,8 @@ public class CodeChangeLogService
     private readonly ILogger<CodeChangeLogService> _logger;
     private readonly IConfiguration _configuration;
     private const string SnapshotTableName = "CodeChangeSnapshots";
+    public const string ChangeTypeUpload = "Upload";
+    public const string ChangeTypeCommunityImport = "CommunityImport";
 
     public CodeChangeLogService(
         TableServiceClient tableServiceClient,
@@ -58,6 +60,35 @@ public class CodeChangeLogService
         }
     }
 
+    public virtual async Task LogPackageEventAsync(
+        int jobId,
+        string changeType,
+        string fileName,
+        string summary,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (!IsEnabled()) return;
+
+            var (userId, userName) = await GetCurrentUserAsync();
+            if (string.IsNullOrEmpty(userId)) return;
+
+            var tableClient = _tableServiceClient.GetTableClient(SnapshotTableName);
+            await tableClient.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+
+            var rowKey = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid():N}";
+            var packageEvent = CreatePackageEventEntity(
+                jobId, rowKey, changeType, fileName, summary, userId, userName);
+
+            await tableClient.AddEntityAsync(packageEvent, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to log package event for job {JobId}, file {FileName}", jobId, fileName);
+        }
+    }
+
     public async Task<List<JobCodeChangeLog>> GetChangeHistoryAsync(int jobId, int? take = 20, int? skip = 0)
     {
         var results = new List<JobCodeChangeLog>();
@@ -69,7 +100,7 @@ public class CodeChangeLogService
             var entities = tableClient.QueryAsync<TableEntity>(
                 filter: $"PartitionKey eq '{partitionKey}'",
                 select: new[] { "RowKey", "FileName", "ChangeType", "UserId", "UserName", "Language",
-                                "Summary", "LinesAdded", "LinesRemoved", "ContentHash", "Timestamp" });
+                                "Summary", "HasSnapshot", "LinesAdded", "LinesRemoved", "ContentHash", "Timestamp" });
 
             await foreach (var entity in entities)
             {
@@ -225,6 +256,7 @@ public class CodeChangeLogService
                 { "ChangeType", changeType },
                 { "UserName", userName },
                 { "Language", language },
+                { "HasSnapshot", true },
                 { "Summary", summary?.Length > 1000 ? summary[..1000] : summary },
                 { "LinesAdded", linesAdded },
                 { "LinesRemoved", linesRemoved }
@@ -239,7 +271,7 @@ public class CodeChangeLogService
         }
     }
 
-    private static JobCodeChangeLog MapEntityToChangeLog(TableEntity entity, int jobId)
+    internal static JobCodeChangeLog MapEntityToChangeLog(TableEntity entity, int jobId)
     {
         // Parse CreatedDate from RowKey (format: yyyyMMddHHmmssfff_guid) or fall back to Timestamp
         var createdDate = entity.Timestamp?.UtcDateTime ?? DateTime.UtcNow;
@@ -262,10 +294,34 @@ public class CodeChangeLogService
             UserId = entity.GetString("UserId") ?? "",
             UserName = entity.GetString("UserName") ?? "Unknown",
             Language = entity.GetString("Language") ?? "",
+            HasSnapshot = entity.GetBoolean("HasSnapshot") ?? true,
             Summary = entity.GetString("Summary") ?? "",
             LinesAdded = entity.GetInt32("LinesAdded") ?? 0,
             LinesRemoved = entity.GetInt32("LinesRemoved") ?? 0,
             CreatedDate = createdDate
+        };
+    }
+
+    internal static TableEntity CreatePackageEventEntity(
+        int jobId,
+        string rowKey,
+        string changeType,
+        string fileName,
+        string summary,
+        string userId,
+        string userName)
+    {
+        return new TableEntity(jobId.ToString(), rowKey)
+        {
+            { "FileName", fileName },
+            { "UserId", userId },
+            { "ChangeType", changeType },
+            { "UserName", userName },
+            { "Language", "" },
+            { "HasSnapshot", false },
+            { "Summary", summary?.Length > 1000 ? summary[..1000] : summary },
+            { "LinesAdded", 0 },
+            { "LinesRemoved", 0 }
         };
     }
 

@@ -159,6 +159,10 @@
                             </RadzenText>
                             <RadzenButton Text="Refresh Logs" Icon="refresh" ButtonStyle="ButtonStyle.Secondary" Size="ButtonSize.Small" Click="@OnRefreshLogs" />
                         </RadzenStack>
+                        @if (!string.IsNullOrWhiteSpace(logOutput))
+                        {
+                            <pre style="margin: 0; padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; color: #334155; white-space: pre-wrap;">@logOutput</pre>
+                        }
                         @* Log Output *@
                         @if (isLoadingLogs)
                         {
@@ -936,11 +940,14 @@ except Exception as e:
 
             logOutput += $"[{DateTime.Now:HH:mm:ss}] Package created: {Path.GetFileName(packagePath)}\n";
 
-            // Trigger download using JavaScript
             var downloadUrl = $"/api/download-package?path={Uri.EscapeDataString(packagePath)}";
-            await JSRuntime.InvokeVoidAsync("open", downloadUrl, "_blank");
+            var fileName = Path.GetFileName(packagePath);
+            var result = await JSRuntime.InvokeAsync<BrowserDownloadResult>(
+                "downloadFileFromUrl", downloadUrl, fileName);
 
-            logOutput += $"[{DateTime.Now:HH:mm:ss}] Download initiated!\n";
+            logOutput += result.Ok
+                ? $"[{DateTime.Now:HH:mm:ss}] Download started\n"
+                : $"[{DateTime.Now:HH:mm:ss}] Download failed (HTTP {result.Status})\n";
         }
         catch (Exception ex)
         {
@@ -2029,6 +2036,8 @@ except Exception as e:
         public int LastJobId { get; set; }
         public int LastJobInstanceId { get; set; }
     }
+
+    private sealed record BrowserDownloadResult(bool Ok, int Status);
 
     private async Task OnCheckCopilotHealth()
     {
