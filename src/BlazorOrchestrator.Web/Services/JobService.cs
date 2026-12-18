@@ -40,6 +40,55 @@ public class JobService
             .FirstOrDefaultAsync(j => j.Id == jobId);
     }
 
+    public async Task<Dictionary<int, JobRunSnapshot>> GetJobRunSnapshotsAsync()
+    {
+        var jobs = await CreateJobRunSnapshotSeedQuery().ToListAsync();
+        var latestInstanceIds = await CreateLatestJobInstanceIdsQuery().ToListAsync();
+        var latestInstances = latestInstanceIds.Count == 0
+            ? []
+            : await CreateLatestJobRunSummariesQuery(latestInstanceIds.ToArray()).ToListAsync();
+        var latestByJobId = latestInstances.ToDictionary(instance => instance.JobId);
+
+        return jobs.ToDictionary(
+            job => job.JobId,
+            job => new JobRunSnapshot(
+                job.JobId,
+                job.JobEnabled,
+                job.ScheduleLastRunUtc,
+                latestByJobId.GetValueOrDefault(job.JobId)));
+    }
+
+    internal IQueryable<JobRunSnapshotSeed> CreateJobRunSnapshotSeedQuery() =>
+        _dbContext.Jobs
+            .AsNoTracking()
+            .Select(job => new JobRunSnapshotSeed(
+                job.Id,
+                job.JobEnabled,
+                job.JobSchedules.Max(schedule => schedule.LastRun)));
+
+    internal IQueryable<int> CreateLatestJobInstanceIdsQuery() =>
+        _dbContext.JobInstances
+            .AsNoTracking()
+            .GroupBy(instance => instance.JobSchedule.JobId)
+            .Select(group => group.Max(instance => instance.Id));
+
+    internal IQueryable<JobRunSummary> CreateLatestJobRunSummariesQuery(IReadOnlyCollection<int> latestInstanceIds) =>
+        _dbContext.JobInstances
+            .AsNoTracking()
+            .Where(instance => latestInstanceIds.Contains(instance.Id))
+            .Select(instance => new JobRunSummary(
+                instance.JobSchedule.JobId,
+                instance.Id,
+                instance.CreatedDate,
+                instance.UpdatedDate,
+                instance.AgentId,
+                instance.HasError));
+
+    internal sealed record JobRunSnapshotSeed(
+        int JobId,
+        bool JobEnabled,
+        DateTime? ScheduleLastRunUtc);
+
     public async Task<Job> CreateJobAsync(string jobName, int organizationId, string? environment = null)
     {
         // Get the default queue - look for "default" queue by name

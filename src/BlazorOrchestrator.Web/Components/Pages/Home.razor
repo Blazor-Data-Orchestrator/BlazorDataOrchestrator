@@ -176,14 +176,7 @@ else
                                                   Style="border-color: #d1d5db; color: #374151;" Click="@(() => OpenJobDetailsDialog(job.Id))" />
                                     <RadzenButton Text="Schedule" ButtonStyle="ButtonStyle.Light" Variant="Variant.Outlined" Size="ButtonSize.Small"
                                                   Style="border-color: #d1d5db; color: #374151;" Click="@(() => OpenJobScheduleDialog(job.Id))" />
-                                    @if (job.IsRunning)
-                                    {
-                                        <RadzenButton Text="Run Now" ButtonStyle="ButtonStyle.Success" Size="ButtonSize.Small"
-                                                      Style="background-color: #16a34a; color: #fff; border: none;" Click="@(() => RunJobNow(job))" />
-                                        <RadzenButton Text="Stop" ButtonStyle="ButtonStyle.Danger" Variant="Variant.Text" Size="ButtonSize.Small"
-                                                      Style="color: #ef4444; font-weight: 500;" />
-                                    }
-                                    else if (job.IsEnabled)
+                                    @if (job.IsEnabled)
                                     {
                                         <RadzenButton Text="Run Now" ButtonStyle="ButtonStyle.Success" Size="ButtonSize.Small"
                                                       Style="background-color: #16a34a; color: #fff; border: none;" Click="@(() => RunJobNow(job))" />
@@ -368,21 +361,26 @@ else
         try
         {
             var jobs = await JobService.GetJobsAsync();
+            var snapshots = await JobService.GetJobRunSnapshotsAsync();
             AllJobs = new List<JobViewModel>();
 
             foreach (var j in jobs)
             {
+                var snapshot = snapshots.GetValueOrDefault(j.Id);
+                var state = JobRunStatusResolver.Resolve(
+                    snapshot?.JobEnabled ?? j.JobEnabled,
+                    snapshot?.Latest);
                 var jobGroups = await JobGroupService.GetJobGroupsForJobAsync(j.Id);
                 AllJobs.Add(new JobViewModel
                 {
                     Id = j.Id,
                     Name = j.JobName ?? "Unnamed Job",
-                    IsRunning = j.JobInProcess,
-                    IsEnabled = j.JobEnabled,
-                    IsQueued = j.JobQueued,
-                    HasError = j.JobInError,
+                    IsRunning = state == JobRunState.Running,
+                    IsEnabled = snapshot?.JobEnabled ?? j.JobEnabled,
+                    IsQueued = state == JobRunState.Queued,
+                    HasError = state == JobRunState.Error,
                     HasCode = await JobManager.JobPackageExistsAsync(j.JobCodeFile),
-                    LastRun = GetLastRunDisplay(j),
+                    LastRun = GetLastRunDisplay(JobRunStatusResolver.ResolveLastRunUtc(snapshot)),
                     NextRun = GetNextRunDisplay(j),
                     JobGroups = jobGroups.Select(g => g.JobGroupName ?? "Unnamed").ToList(),
                     JobGroupIds = jobGroups.Select(g => g.Id).ToList()
@@ -424,13 +422,8 @@ else
         ApplyJobGroupFilter();
     }
 
-    private string GetLastRunDisplay(Job job)
+    private string GetLastRunDisplay(DateTime? lastRun)
     {
-        var lastRun = job.JobSchedules?
-            .Where(s => s.LastRun.HasValue)
-            .OrderByDescending(s => s.LastRun)
-            .FirstOrDefault()?.LastRun;
-
         if (!lastRun.HasValue)
             return "Never";
 

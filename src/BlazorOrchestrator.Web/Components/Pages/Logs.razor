@@ -304,29 +304,25 @@
         try
         {
             var jobs = await ExecuteDbCallAsync(JobService.GetJobsWithLatestInstanceAsync, token);
+            var runs = await ExecuteDbCallAsync(JobService.GetJobRunSnapshotsAsync, token);
             var summaries = new List<JobActivitySummary>();
 
             foreach (var job in jobs)
             {
-                var latestInstance = job.JobSchedules
-                    .SelectMany(s => s.JobInstances)
-                    .OrderByDescending(i => i.CreatedDate)
-                    .FirstOrDefault();
-
-                var lastSchedule = job.JobSchedules
-                    .Where(s => s.LastRun.HasValue)
-                    .OrderByDescending(s => s.LastRun)
-                    .FirstOrDefault();
-
-                string status = GetJobStatus(job);
-                string lastRun = lastSchedule?.LastRun.HasValue == true
-                    ? FormatRelativeTime(lastSchedule.LastRun!.Value)
+                var snapshot = runs.GetValueOrDefault(job.Id);
+                var latest = snapshot?.Latest;
+                var state = JobRunStatusResolver.Resolve(
+                    snapshot?.JobEnabled ?? job.JobEnabled,
+                    latest);
+                var lastRunUtc = JobRunStatusResolver.ResolveLastRunUtc(snapshot);
+                string lastRun = lastRunUtc.HasValue
+                    ? FormatRelativeTime(lastRunUtc.Value)
                     : "Never";
 
                 string duration = "-";
-                if (latestInstance != null && latestInstance.UpdatedDate.HasValue)
+                if (latest?.UpdatedUtc is not null)
                 {
-                    var diff = latestInstance.UpdatedDate.Value - latestInstance.CreatedDate;
+                    var diff = latest.UpdatedUtc.Value - latest.CreatedUtc;
                     duration = FormatDuration(diff);
                 }
 
@@ -334,13 +330,13 @@
                 {
                     JobId = job.Id,
                     JobName = job.JobName ?? "Unnamed Job",
-                    Status = status,
+                    Status = JobRunStatusResolver.ToDisplayText(state),
                     LastRun = lastRun,
                     Duration = duration,
                     LatestMessage = "Loading…",
-                    LatestInstanceId = latestInstance?.Id,
-                    HasError = job.JobInError,
-                    IsRunning = job.JobInProcess
+                    LatestInstanceId = latest?.LatestInstanceId,
+                    HasError = state == JobRunState.Error,
+                    IsRunning = state == JobRunState.Running
                 });
             }
 
@@ -875,15 +871,6 @@
     }
 
     // ===== Helpers =====
-    private string GetJobStatus(Job job)
-    {
-        if (job.JobInError) return "Error";
-        if (job.JobInProcess) return "Running";
-        if (job.JobQueued) return "Queued";
-        if (job.JobEnabled) return "Ready";
-        return "Disabled";
-    }
-
     private string FormatRelativeTime(DateTime utcTime)
     {
         var displayTime = TimeDisplayService.ConvertToDisplayTime(utcTime);
