@@ -135,12 +135,20 @@ public class WebNuGetPackageService
     /// <param name="packageStream">The package stream.</param>
     /// <param name="fileName">The package filename.</param>
     /// <returns>The blob name of the uploaded package.</returns>
-    public async Task<string> UploadPackageAsync(int jobId, MemoryStream packageStream, string fileName)
+    public async Task<string> UploadPackageAsync(
+        int jobId,
+        MemoryStream packageStream,
+        string fileName,
+        PackageVersionContext? version = null)
     {
         _logger.LogInformation("Uploading package {FileName} for job {JobId}", fileName, jobId);
         
         packageStream.Position = 0;
-        var blobName = await _jobManager.UploadJobPackageAsync(jobId, packageStream, fileName);
+        var blobName = await _jobManager.UploadJobPackageAsync(
+            jobId,
+            packageStream,
+            fileName,
+            version ?? new PackageVersionContext(PackageVersionSources.Upload));
         
         _logger.LogInformation("Package uploaded as: {BlobName}", blobName);
         
@@ -153,13 +161,16 @@ public class WebNuGetPackageService
     /// <param name="jobId">The job ID.</param>
     /// <param name="codeModel">The job code model.</param>
     /// <returns>The blob name of the uploaded package.</returns>
-    public async Task<string> CreateAndUploadPackageAsync(int jobId, JobCodeModel codeModel)
+    public async Task<string> CreateAndUploadPackageAsync(
+        int jobId,
+        JobCodeModel codeModel,
+        PackageVersionContext? version = null)
     {
         var (packageStream, fileName, _) = await CreatePackageAsync(codeModel, jobId: jobId);
         
         try
         {
-            return await UploadPackageAsync(jobId, packageStream, fileName);
+            return await UploadPackageAsync(jobId, packageStream, fileName, version);
         }
         finally
         {

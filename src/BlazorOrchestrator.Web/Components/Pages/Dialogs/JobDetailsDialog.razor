@@ -4,6 +4,9 @@
 @using BlazorDataOrchestrator.Core
 @using BlazorDataOrchestrator.Core.Configuration
 @using BlazorDataOrchestrator.Core.Services.AI
+@using PackageVersionContext = BlazorDataOrchestrator.Core.Services.PackageVersionContext
+@using PackageVersionSources = BlazorDataOrchestrator.Core.Services.PackageVersionSources
+@using JobPackageVersion = BlazorDataOrchestrator.Core.Services.JobPackageVersion
 @using AIEditorContext = BlazorDataOrchestrator.Core.Models.AIEditorContext
 @using ProposedFileUpdate = BlazorDataOrchestrator.Core.Models.ProposedFileUpdate
 @using JobFileKind = BlazorDataOrchestrator.Core.Models.JobFileKind
@@ -295,7 +298,65 @@ Content-Type: application/json
                             <RadzenAlert AlertStyle="AlertStyle.Info" Shade="Shade.Lighter" AllowClose="false">
                                 Read-only view. The Administrator role is required to edit, upload, download or run job code. Settings files are not shown.
                             </RadzenAlert>
-                            @if (readOnlyFiles == null)
+                            <RadzenSelectBar @bind-Value="@codeEditMode" TValue="CodeEditMode" Size="ButtonSize.Small"
+                                             Change="@OnEditModeChanged" Disabled="@IsPackageMutationBusy">
+                                <Items>
+                                    <RadzenSelectBarItem Text="Code" Value="CodeEditMode.Editor" />
+                                    <RadzenSelectBarItem Text="@($"History ({changeHistoryCount})")" Value="CodeEditMode.History" />
+                                </Items>
+                            </RadzenSelectBar>
+                            @if (codeEditMode == CodeEditMode.History)
+                            {
+                                @if (isLoadingHistory)
+                                {
+                                    <RadzenProgressBarCircular ShowValue="false" Mode="ProgressBarMode.Indeterminate" />
+                                }
+                                else if (!changeHistory.Any())
+                                {
+                                    <RadzenAlert AlertStyle="AlertStyle.Info" Shade="Shade.Lighter" AllowClose="false">
+                                        No package version or code change history found for this job.
+                                    </RadzenAlert>
+                                }
+                                else
+                                {
+                                    @foreach (var change in changeHistory)
+                                    {
+                                        <RadzenCard Style="padding: 0.75rem;">
+                                            <RadzenStack Gap="0.25rem">
+                                                <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.5rem">
+                                                    <RadzenBadge BadgeStyle="@GetChangeTypeBadgeStyle(change.ChangeType)"
+                                                                 Text="@GetChangeTypeDisplayName(change.ChangeType)" />
+                                                    @if (change.IsCurrentPackage)
+                                                    {
+                                                        <RadzenBadge BadgeStyle="BadgeStyle.Primary" Text="Current" />
+                                                    }
+                                                    <RadzenText TextStyle="TextStyle.Body2" Style="font-weight: 600;">@change.FileName</RadzenText>
+                                                </RadzenStack>
+                                                @if (!string.IsNullOrEmpty(change.Summary))
+                                                {
+                                                    <RadzenText TextStyle="TextStyle.Caption" Style="color: #666;">@change.Summary</RadzenText>
+                                                }
+                                                <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.5rem">
+                                                    <RadzenText TextStyle="TextStyle.Caption" Style="color: #888;">
+                                                        @change.UserName — @change.CreatedDate.ToString("yyyy-MM-dd HH:mm:ss") UTC
+                                                    </RadzenText>
+                                                    @if (change.IsPackageVersion && change.PackageSizeBytes.HasValue)
+                                                    {
+                                                        <RadzenText TextStyle="TextStyle.Caption" Style="color: #888;">@FormatPackageSize(change.PackageSizeBytes.Value)</RadzenText>
+                                                    }
+                                                </RadzenStack>
+                                            </RadzenStack>
+                                        </RadzenCard>
+                                    }
+                                    @if (changeHistory.Count >= historyPageSize)
+                                    {
+                                        <RadzenButton Text="Load More" Icon="expand_more" ButtonStyle="ButtonStyle.Light"
+                                                      Size="ButtonSize.Small" Click="@LoadMoreHistory"
+                                                      Disabled="@IsPackageMutationBusy" />
+                                    }
+                                }
+                            }
+                            else if (readOnlyFiles == null)
                             {
                                 <RadzenButton Text="View Code" Icon="visibility" ButtonStyle="ButtonStyle.Info" Size="ButtonSize.Small"
                                               Click="@LoadReadOnlyCodeAsync" IsBusy="@isLoadingReadOnlyCode" Disabled="@(!hasPackage)"
@@ -327,7 +388,7 @@ Content-Type: application/json
                         <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.5rem">
                             <RadzenLabel Text="Mode:" Style="font-weight: 500;" />
                             <RadzenSelectBar @bind-Value="@codeEditMode" TValue="CodeEditMode" Size="ButtonSize.Small"
-                                             Change="@OnEditModeChanged" Disabled="@IsUploading">
+                                             Change="@OnEditModeChanged" Disabled="@IsPackageMutationBusy">
                                 <Items>
                                     <RadzenSelectBarItem Text="Editor" Value="CodeEditMode.Editor" />
                                     <RadzenSelectBarItem Text="Upload" Value="CodeEditMode.Upload" />
@@ -380,10 +441,10 @@ Content-Type: application/json
                                                   title="Open AI Code Assistant" />
                                     <RadzenButton Text="Save & Compile" Icon="save" ButtonStyle="ButtonStyle.Success" 
                                                   Size="ButtonSize.Medium" Click="@SaveAndCompileCode" 
-                                                  IsBusy="@isCompilingCode" />
+                                                  IsBusy="@isCompilingCode" Disabled="@IsPackageMutationBusy" />
                                     <RadzenButton Text="Run Job Now" Icon="play_arrow" ButtonStyle="ButtonStyle.Success" 
                                                   Size="ButtonSize.Medium" Click="@RunJobWithCode" 
-                                                  IsBusy="@isRunningJobWithCode" />
+                                                  IsBusy="@isRunningJobWithCode" Disabled="@IsPackageMutationBusy" />
                                 }
                             </RadzenStack>
                         </RadzenStack>
@@ -442,7 +503,7 @@ Content-Type: application/json
                                         Upload NuGet Package (.nupkg)
                                     </RadzenText>
                                     <RadzenStack Orientation="Orientation.Horizontal" Gap="0.5rem" AlignItems="AlignItems.Center">
-                                        <InputFile OnChange="@OnFileSelected" accept=".nupkg,.zip" Disabled="@IsUploading" />
+                                        <InputFile OnChange="@OnFileSelected" accept=".nupkg,.zip" Disabled="@IsPackageMutationBusy" />
                                         @if (IsUploading)
                                         {
                                             <RadzenProgressBarCircular ShowValue="false" 
@@ -479,8 +540,12 @@ Content-Type: application/json
                                             <RadzenStack Orientation="Orientation.Horizontal" JustifyContent="JustifyContent.SpaceBetween" AlignItems="AlignItems.Start">
                                                 <RadzenStack Gap="0.25rem">
                                                     <RadzenStack Orientation="Orientation.Horizontal" AlignItems="AlignItems.Center" Gap="0.5rem">
-                                                        <RadzenBadge BadgeStyle="@GetChangeTypeBadgeStyle(change.ChangeType)" 
-                                                                     Text="@change.ChangeType" />
+                                                        <RadzenBadge BadgeStyle="@GetChangeTypeBadgeStyle(change.ChangeType)"
+                                                                     Text="@GetChangeTypeDisplayName(change.ChangeType)" />
+                                                        @if (change.IsCurrentPackage)
+                                                        {
+                                                            <RadzenBadge BadgeStyle="BadgeStyle.Primary" Text="Current" />
+                                                        }
                                                         <RadzenText TextStyle="TextStyle.Body2" Style="font-weight: 600;">
                                                             @change.FileName
                                                         </RadzenText>
@@ -495,6 +560,12 @@ Content-Type: application/json
                                                         <RadzenText TextStyle="TextStyle.Caption" Style="color: #888;">
                                                             @change.UserName — @change.CreatedDate.ToString("yyyy-MM-dd HH:mm:ss") UTC
                                                         </RadzenText>
+                                                        @if (change.IsPackageVersion && change.PackageSizeBytes.HasValue)
+                                                        {
+                                                            <RadzenText TextStyle="TextStyle.Caption" Style="color: #888;">
+                                                                @FormatPackageSize(change.PackageSizeBytes.Value)
+                                                            </RadzenText>
+                                                        }
                                                         @if (change.LinesAdded > 0 || change.LinesRemoved > 0)
                                                         {
                                                             <RadzenText TextStyle="TextStyle.Caption" Style="color: #2e7d32;">+@change.LinesAdded</RadzenText>
@@ -503,6 +574,21 @@ Content-Type: application/json
                                                     </RadzenStack>
                                                 </RadzenStack>
                                                 <RadzenStack Orientation="Orientation.Horizontal" Gap="0.25rem">
+                                                    @if (change.IsPackageVersion && IsAdmin)
+                                                    {
+                                                        <RadzenButton Text="Download" Icon="download" Size="ButtonSize.ExtraSmall"
+                                                                      ButtonStyle="ButtonStyle.Info" Variant="Variant.Text"
+                                                                      Disabled="@IsPackageMutationBusy"
+                                                                      Click="@(() => DownloadPackageVersion(change))" />
+                                                        @if (!change.IsCurrentPackage)
+                                                        {
+                                                            <RadzenButton Text="Revert" Icon="restore" Size="ButtonSize.ExtraSmall"
+                                                                          ButtonStyle="ButtonStyle.Warning" Variant="Variant.Text"
+                                                                          IsBusy="@(isRevertingPackage && revertingPackageVersionId == change.PackageVersionId)"
+                                                                          Disabled="@IsPackageMutationBusy"
+                                                                          Click="@(() => RevertPackageVersion(change))" />
+                                                        }
+                                                    }
                                                     @if (change.HasSnapshot && !string.IsNullOrEmpty(change.SnapshotRowKey))
                                                     {
                                                         <RadzenButton Text="View" Icon="visibility" Size="ButtonSize.ExtraSmall"
@@ -521,7 +607,8 @@ Content-Type: application/json
                                     {
                                         <RadzenStack Orientation="Orientation.Horizontal" JustifyContent="JustifyContent.Center">
                                             <RadzenButton Text="Load More" Icon="expand_more" ButtonStyle="ButtonStyle.Light"
-                                                          Size="ButtonSize.Small" Click="@LoadMoreHistory" />
+                                                          Size="ButtonSize.Small" Click="@LoadMoreHistory"
+                                                          Disabled="@IsPackageMutationBusy" />
                                         </RadzenStack>
                                     }
                                 }
@@ -632,6 +719,9 @@ Content-Type: application/json
     private bool IsLoading { get; set; } = true;
     private bool hasPackage;
     private bool IsUploading { get; set; } = false;
+    private bool isRevertingPackage;
+    private string? revertingPackageVersionId;
+    private bool IsPackageMutationBusy => IsUploading || isRevertingPackage || isCompilingCode || isRunningJobWithCode;
     private bool IsRunningJob { get; set; } = false;
     private int SelectedTabIndex { get; set; } = 0;
     private int previousTabIndex = 0;
@@ -716,6 +806,10 @@ Content-Type: application/json
     protected override async Task OnInitializedAsync()
     {
         IsAdmin = (await AuthStateProvider.GetAuthenticationStateAsync()).User.IsInRole("Admin");
+        if (!IsAdmin)
+        {
+            codeEditMode = CodeEditMode.Editor;
+        }
         SelectedTabIndex = InitialTabIndex;
         await LoadCommunitySettingsAsync();
         await LoadJobData();
@@ -745,7 +839,7 @@ Content-Type: application/json
                 await LoadLogs();
                 
                 // Load change history count for the History tab badge
-                try { changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(JobId); } catch { }
+                await RefreshHistoryCountAsync();
                 
                 // Load current job group assignment (single group)
                 var currentGroups = await JobGroupService.GetJobGroupsForJobAsync(JobId);
@@ -1137,7 +1231,7 @@ Content-Type: application/json
 
     private async Task OnFileSelected(InputFileChangeEventArgs e)
     {
-        if (IsUploading || e.File == null) return;
+        if (IsPackageMutationBusy || e.File == null) return;
 
         SelectedFile = e.File;
         await UploadCodeFile();
@@ -1145,7 +1239,7 @@ Content-Type: application/json
 
     private async Task UploadCodeFile()
     {
-        if (SelectedFile == null || Job == null || IsUploading || !EnsureAdmin()) return;
+        if (SelectedFile == null || Job == null || IsPackageMutationBusy || !EnsureAdmin()) return;
 
         IsUploading = true;
         StateHasChanged();
@@ -1194,8 +1288,22 @@ Content-Type: application/json
             }
             memoryStream.Position = 0;
 
-            // Upload package using JobManager - this updates Job.JobCodeFile automatically
-            var blobName = await JobManager.UploadJobPackageAsync(JobId, memoryStream, uploadedFileName);
+            var summary = $"Uploaded {uploadedFileName} ({FormatPackageSize(memoryStream.Length)}).";
+            if (!string.IsNullOrEmpty(previousPackageName))
+            {
+                summary += $" Replaced {previousPackageName}.";
+            }
+
+            var (userId, userName) = await CodeChangeLog.GetCurrentUserAsync();
+            var blobName = await JobManager.UploadJobPackageAsync(
+                JobId,
+                memoryStream,
+                uploadedFileName,
+                new PackageVersionContext(
+                    PackageVersionSources.Upload,
+                    userId,
+                    userName,
+                    summary));
             
             // Update local job object with the new blob name
             Job.JobCodeFile = blobName;
@@ -1203,15 +1311,7 @@ Content-Type: application/json
 
             ResetLoadedPackageState();
 
-            var summary = $"Uploaded {uploadedFileName} ({FormatPackageSize(memoryStream.Length)}). Stored as {blobName}.";
-            if (!string.IsNullOrEmpty(previousPackageName))
-            {
-                summary += $" Replaced {previousPackageName}.";
-            }
-
-            await CodeChangeLog.LogPackageEventAsync(
-                JobId, CodeChangeLogService.ChangeTypeUpload, uploadedFileName, summary);
-            changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(JobId);
+            await RefreshHistoryCountAsync();
 
             NotificationService.Notify(NotificationSeverity.Success, "Success", "Code file uploaded successfully.");
             SelectedFile = null;
@@ -1793,10 +1893,11 @@ Content-Type: application/json
 
     private async Task OnEditModeChanged()
     {
-        if (!EnsureAdmin()) return;
+        if (IsPackageMutationBusy) return;
 
         if (codeEditMode == CodeEditMode.Editor)
         {
+            if (!IsAdmin) return;
             hasLoadedEditorThisSession = true;
 
             // When switching to Editor mode, load package files if available
@@ -1815,7 +1916,7 @@ Content-Type: application/json
         }
         else if (codeEditMode == CodeEditMode.History)
         {
-            await LoadChangeHistory();
+            await RefreshHistoryAsync();
         }
         StateHasChanged();
     }
@@ -1898,11 +1999,6 @@ Content-Type: application/json
                 _logger.LogInformation("Loaded {Count} files from package for job {JobId} with language {Language}", 
                     codeFileList.Count, Job.Id, codeLanguage);
 
-                // Log baseline snapshot
-                if (!string.IsNullOrEmpty(currentJobCode) && !string.IsNullOrEmpty(selectedCodeFile))
-                {
-                    LogCodeChangeInBackground(Job.Id, selectedCodeFile, codeLanguage, "Load", currentJobCode, null, "Code loaded from package");
-                }
             }
             else
             {
@@ -2006,7 +2102,7 @@ Content-Type: application/json
 
     private async Task SaveAndCompileCode()
     {
-        if (jobCodeEditor == null || Job == null || !EnsureAdmin()) return;
+        if (jobCodeEditor == null || Job == null || IsPackageMutationBusy || !EnsureAdmin()) return;
         
         isCompilingCode = true;
         StateHasChanged();
@@ -2201,7 +2297,15 @@ Content-Type: application/json
             
             // Compilation successful - create NuGet package and upload
             var codeModel = FileStorage.ToCodeModel(JobId);
-            var blobName = await PackageService.CreateAndUploadPackageAsync(Job.Id, codeModel);
+            var (userId, userName) = await CodeChangeLog.GetCurrentUserAsync();
+            var blobName = await PackageService.CreateAndUploadPackageAsync(
+                Job.Id,
+                codeModel,
+                new PackageVersionContext(
+                    PackageVersionSources.EditorSave,
+                    userId,
+                    userName,
+                    "Compiled and saved successfully."));
             
             // Update job record
             Job.JobCodeFile = blobName;
@@ -2211,6 +2315,7 @@ Content-Type: application/json
             hasLoadedPackageFiles = false;
 
             LogCodeChangeInBackground(Job.Id, mainFileName, codeLanguage, "CompileSuccess", mainCode, previousMainCode, "Compiled and saved successfully");
+            await RefreshHistoryCountAsync();
             
             NotificationService.Notify(NotificationSeverity.Success, "Success", 
                 "Code compiled and saved successfully!");
@@ -2257,7 +2362,7 @@ Content-Type: application/json
 
     private async Task RunJobWithCode()
     {
-        if (Job == null || !EnsureAdmin()) return;
+        if (Job == null || IsPackageMutationBusy || !EnsureAdmin()) return;
         
         isRunningJobWithCode = true;
         StateHasChanged();
@@ -2341,10 +2446,20 @@ Content-Type: application/json
                 
                 // Create and upload NuGet package
                 var codeModel = FileStorage.ToCodeModel(JobId);
-                var blobName = await PackageService.CreateAndUploadPackageAsync(Job.Id, codeModel);
+                var (userId, userName) = await CodeChangeLog.GetCurrentUserAsync();
+                var blobName = await PackageService.CreateAndUploadPackageAsync(
+                    Job.Id,
+                    codeModel,
+                    new PackageVersionContext(
+                        PackageVersionSources.EditorRun,
+                        userId,
+                        userName,
+                        "Compiled from the editor for Run with code."));
                 
                 Job.JobCodeFile = blobName;
                 hasPackage = true;
+                hasLoadedPackageFiles = false;
+                await RefreshHistoryCountAsync();
             }
             else if (string.IsNullOrEmpty(Job.JobCodeFile))
             {
@@ -2750,29 +2865,49 @@ Content-Type: application/json
             try
             {
                 await CodeChangeLog.LogCodeChangeAsync(jobId, fileName, language, changeType, content, previousContent, summary);
-                var count = await CodeChangeLog.GetChangeCountAsync(jobId);
-                await InvokeAsync(() =>
-                {
-                    changeHistoryCount = count;
-                    StateHasChanged();
-                });
+                await InvokeAsync(RefreshHistoryCountAsync);
             }
             catch { }
         });
     }
 
-    private async Task LoadChangeHistory()
+    private async Task<IReadOnlyList<JobPackageVersion>> GetPackageVersionsForHistoryAsync()
+    {
+        try
+        {
+            return await JobManager.GetPackageVersionsAsync(JobId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to load package versions for job {JobId}", JobId);
+            return [];
+        }
+    }
+
+    private async Task RefreshHistoryCountAsync()
+    {
+        var versions = await GetPackageVersionsForHistoryAsync();
+        changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(JobId, versions.Count);
+        StateHasChanged();
+    }
+
+    private async Task RefreshHistoryAsync()
     {
         if (Job == null) return;
 
         isLoadingHistory = true;
         historySkip = 0;
         StateHasChanged();
-
         try
         {
-            changeHistory = await CodeChangeLog.GetChangeHistoryAsync(Job.Id, historyPageSize, 0);
-            changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(Job.Id);
+            var versions = await GetPackageVersionsForHistoryAsync();
+            changeHistory = await CodeChangeLog.GetChangeHistoryAsync(
+                Job.Id,
+                historyPageSize,
+                0,
+                versions,
+                Job.JobCodeFile);
+            changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(Job.Id, versions.Count);
         }
         catch (Exception ex)
         {
@@ -2788,19 +2923,134 @@ Content-Type: application/json
 
     private async Task LoadMoreHistory()
     {
-        if (Job == null) return;
+        if (Job == null || IsPackageMutationBusy) return;
 
         historySkip += historyPageSize;
         try
         {
-            var moreHistory = await CodeChangeLog.GetChangeHistoryAsync(Job.Id, historyPageSize, historySkip);
+            var versions = await GetPackageVersionsForHistoryAsync();
+            var moreHistory = await CodeChangeLog.GetChangeHistoryAsync(
+                Job.Id,
+                historyPageSize,
+                historySkip,
+                versions,
+                Job.JobCodeFile);
             changeHistory.AddRange(moreHistory);
+            changeHistoryCount = await CodeChangeLog.GetChangeCountAsync(Job.Id, versions.Count);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load more change history for job {JobId}", Job.Id);
         }
         StateHasChanged();
+    }
+
+    private async Task DownloadPackageVersion(BlazorOrchestrator.Web.Data.Data.JobCodeChangeLog change)
+    {
+        if (Job == null
+            || !change.IsPackageVersion
+            || string.IsNullOrEmpty(change.PackageVersionId)
+            || IsPackageMutationBusy
+            || !EnsureAdmin())
+        {
+            return;
+        }
+
+        try
+        {
+            var downloadUrl = $"/api/job-package/{JobId}/versions/{change.PackageVersionId}/download";
+            var fileName = Path.GetFileName(change.FileName);
+            var result = await JSRuntime.InvokeAsync<BrowserDownloadResult>(
+                "downloadFileFromUrl", downloadUrl, fileName);
+            if (!result.Ok)
+            {
+                NotificationService.Notify(
+                    NotificationSeverity.Error,
+                    "Error",
+                    result.Status == 404
+                        ? "The package for this version is no longer in storage."
+                        : $"Failed to download package (HTTP {result.Status}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            NotificationService.Notify(
+                NotificationSeverity.Error,
+                "Error",
+                $"Failed to download package version: {ex.Message}");
+        }
+    }
+
+    private async Task RevertPackageVersion(BlazorOrchestrator.Web.Data.Data.JobCodeChangeLog change)
+    {
+        if (Job == null
+            || !change.IsPackageVersion
+            || change.IsCurrentPackage
+            || string.IsNullOrEmpty(change.PackageVersionId)
+            || IsPackageMutationBusy
+            || !EnsureAdmin())
+        {
+            return;
+        }
+
+        var confirmed = await DialogService.Confirm(
+            $"Revert this job to {change.FileName} from {change.CreatedDate:yyyy-MM-dd HH:mm:ss} UTC? " +
+            "The next run, including jobs already queued but not started, will use the reverted package. " +
+            "The Editor will reload from it.",
+            "Confirm Package Revert",
+            new ConfirmOptions { OkButtonText = "Revert", CancelButtonText = "Cancel" });
+
+        if (confirmed != true || IsPackageMutationBusy)
+        {
+            return;
+        }
+
+        isRevertingPackage = true;
+        revertingPackageVersionId = change.PackageVersionId;
+        StateHasChanged();
+
+        try
+        {
+            var (userId, userName) = await CodeChangeLog.GetCurrentUserAsync();
+            var blobName = await JobManager.RevertJobPackageAsync(
+                JobId,
+                change.PackageVersionId,
+                new PackageVersionContext(
+                    PackageVersionSources.Revert,
+                    userId,
+                    userName,
+                    $"Reverted to package version {change.PackageVersionId}."));
+
+            Job.JobCodeFile = blobName;
+            hasPackage = true;
+            ResetLoadedPackageState();
+            await RefreshHistoryAsync();
+
+            NotificationService.Notify(
+                NotificationSeverity.Success,
+                "Reverted",
+                "The selected package version is now current.");
+        }
+        catch (FileNotFoundException)
+        {
+            NotificationService.Notify(
+                NotificationSeverity.Error,
+                "Revert Failed",
+                "The package for this version is no longer in storage.");
+        }
+        catch (Exception ex)
+        {
+            NotificationService.Notify(
+                NotificationSeverity.Error,
+                "Revert Failed",
+                ex.Message);
+        }
+        finally
+        {
+            isRevertingPackage = false;
+            revertingPackageVersionId = null;
+            StateHasChanged();
+        }
     }
 
     private async Task ViewSnapshot(BlazorOrchestrator.Web.Data.Data.JobCodeChangeLog change)
@@ -2895,7 +3145,27 @@ Content-Type: application/json
             "FileEdit" => BadgeStyle.Primary,
             "Upload" => BadgeStyle.Success,
             "CommunityImport" => BadgeStyle.Info,
+            "EditorSave" => BadgeStyle.Success,
+            "EditorRun" => BadgeStyle.Success,
+            "DesignerUpload" => BadgeStyle.Info,
+            "Revert" => BadgeStyle.Warning,
+            "Baseline" => BadgeStyle.Light,
             _ => BadgeStyle.Light
+        };
+    }
+
+    private static string GetChangeTypeDisplayName(string changeType)
+    {
+        return changeType switch
+        {
+            PackageVersionSources.EditorSave => "Save & Compile",
+            PackageVersionSources.EditorRun => "Run with code",
+            PackageVersionSources.CommunityImport => "Community import",
+            PackageVersionSources.DesignerUpload => "Designer upload",
+            PackageVersionSources.Revert => "Revert",
+            PackageVersionSources.Baseline => "Baseline",
+            PackageVersionSources.Upload => "Upload",
+            _ => changeType
         };
     }
 }

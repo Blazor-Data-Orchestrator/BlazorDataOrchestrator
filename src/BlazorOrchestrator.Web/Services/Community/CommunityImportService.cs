@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using BlazorDataOrchestrator.Core;
+using BlazorDataOrchestrator.Core.Services;
 using BlazorOrchestrator.Web.Services;
 
 namespace BlazorOrchestrator.Web.Services.Community;
@@ -35,7 +36,7 @@ public sealed class CommunityImportService : ICommunityImportService
     private readonly ICommunityClient _communityClient;
     private readonly ICommunitySettingsService _settingsService;
     private readonly JobService _jobService;
-    private readonly Func<int, Stream, string, Task<string>> _uploadPackageAsync;
+    private readonly Func<int, Stream, string, PackageVersionContext, Task<string>> _uploadPackageAsync;
     private readonly CodeChangeLogService _codeChangeLogService;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<CommunityImportService> _logger;
@@ -63,7 +64,7 @@ public sealed class CommunityImportService : ICommunityImportService
         ICommunityClient communityClient,
         ICommunitySettingsService settingsService,
         JobService jobService,
-        Func<int, Stream, string, Task<string>> uploadPackageAsync,
+        Func<int, Stream, string, PackageVersionContext, Task<string>> uploadPackageAsync,
         CodeChangeLogService codeChangeLogService,
         IHttpClientFactory httpClientFactory,
         ILogger<CommunityImportService> logger)
@@ -144,19 +145,19 @@ public sealed class CommunityImportService : ICommunityImportService
         {
             using var stream = new MemoryStream(bytes, writable: false);
             var packageFileName = $"{request.PackageIdentifier}.{ticket.Version}.nupkg";
-            var blobName = await _uploadPackageAsync(job.Id, stream, packageFileName);
+            var (userId, userName) = await _codeChangeLogService.GetCurrentUserAsync();
+            var version = new PackageVersionContext(
+                PackageVersionSources.CommunityImport,
+                userId,
+                userName,
+                $"Imported community package {request.PackageIdentifier} v{ticket.Version}.");
+            var blobName = await _uploadPackageAsync(job.Id, stream, packageFileName, version);
 
             // Third-party code is never scheduled or enabled on import.
             job.JobEnabled = false;
             job.JobQueued = false;
             job.JobCodeFile = blobName;
             await _jobService.UpdateJobAsync(job);
-
-            await SafeLogPackageEventAsync(
-                job.Id,
-                packageFileName,
-                $"Imported community package {request.PackageIdentifier} v{ticket.Version}. Stored as {blobName}.",
-                ct);
 
             await SafeRecordInstallAsync(request, succeeded: true, ct);
 
@@ -256,30 +257,6 @@ public sealed class CommunityImportService : ICommunityImportService
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Recording the community install failed");
-        }
-    }
-
-    private async Task SafeLogPackageEventAsync(
-        int jobId,
-        string packageFileName,
-        string summary,
-        CancellationToken ct)
-    {
-        try
-        {
-            await _codeChangeLogService.LogPackageEventAsync(
-                jobId,
-                CodeChangeLogService.ChangeTypeCommunityImport,
-                packageFileName,
-                summary,
-                ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                ex,
-                "Recording the community import history for job {JobId} failed",
-                jobId);
         }
     }
 }

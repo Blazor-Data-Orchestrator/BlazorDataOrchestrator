@@ -100,6 +100,11 @@ namespace BlazorDataOrchestrator.Core
         private readonly QueueServiceClient? _queueServiceClient;
         private readonly BlobServiceClient? _blobServiceClient;
         private readonly Func<string?, int?, CancellationToken, IAsyncEnumerable<TableEntity>> _queryLogEntries;
+        private readonly JobPackageVersionStore? _packageVersionStore;
+        private readonly PackageWriteCoordinator? _packageWriteCoordinator;
+
+        public bool KeepPackageHistory { get; set; } = true;
+        public int MaxPackageVersionsPerJob { get; set; } = 20;
 
         /// <summary>
         /// Creates a JobManager using raw connection strings. Suitable for local dev with Azurite
@@ -134,6 +139,8 @@ namespace BlazorDataOrchestrator.Core
                     filter: filter,
                     maxPerPage: maxPerPage,
                     cancellationToken: cancellationToken);
+            _packageVersionStore = new JobPackageVersionStore(tableServiceClient, _packageContainerClient);
+            _packageWriteCoordinator = CreatePackageWriteCoordinator();
         }
 
         /// <summary>
@@ -169,6 +176,8 @@ namespace BlazorDataOrchestrator.Core
                     filter: filter,
                     maxPerPage: maxPerPage,
                     cancellationToken: cancellationToken);
+            _packageVersionStore = new JobPackageVersionStore(tableServiceClient, _packageContainerClient);
+            _packageWriteCoordinator = CreatePackageWriteCoordinator();
         }
 
         internal JobManager(
@@ -185,6 +194,80 @@ namespace BlazorDataOrchestrator.Core
             _jobQueueClient = null!;
             _packageContainerClient = null!;
             _queryLogEntries = queryLogEntries;
+        }
+
+        private PackageWriteCoordinator CreatePackageWriteCoordinator() =>
+            new(
+                async (blobName, content, ct) =>
+                {
+                    if (content.CanSeek)
+                    {
+                        content.Position = 0;
+                    }
+
+                    var blob = _packageContainerClient.GetBlobClient(blobName);
+                    await blob.UploadAsync(
+                        content,
+                        new Azure.Storage.Blobs.Models.BlobHttpHeaders
+                        {
+                            ContentType = "application/octet-stream"
+                        },
+                        cancellationToken: ct);
+                },
+                SaveJobCodeFileAsync,
+                ReadJobCodeFileFreshAsync,
+                async (blobName, ct) =>
+                {
+                    try
+                    {
+                        var properties = await _packageContainerClient
+                            .GetBlobClient(blobName)
+                            .GetPropertiesAsync(cancellationToken: ct);
+                        return properties.Value.LastModified;
+                    }
+                    catch (Azure.RequestFailedException ex) when (ex.Status == 404)
+                    {
+                        return null;
+                    }
+                },
+                async (blobName, ct) =>
+                    await _packageContainerClient
+                        .GetBlobClient(blobName)
+                        .DeleteIfExistsAsync(cancellationToken: ct),
+                _packageVersionStore,
+                (level, message) => LogAsync(
+                    "PackageVersion",
+                    message,
+                    level));
+
+        private async Task SaveJobCodeFileAsync(
+            int jobId,
+            string blobName,
+            CancellationToken cancellationToken)
+        {
+            using var context = CreateDbContext();
+            var job = await context.Jobs.FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken);
+            if (job is null)
+            {
+                throw new ArgumentException($"Job {jobId} not found.");
+            }
+
+            job.JobCodeFile = blobName;
+            job.UpdatedDate = DateTime.UtcNow;
+            job.UpdatedBy = "System";
+            await context.SaveChangesAsync(cancellationToken);
+        }
+
+        private async Task<string?> ReadJobCodeFileFreshAsync(
+            int jobId,
+            CancellationToken cancellationToken)
+        {
+            using var context = CreateDbContext();
+            return await context.Jobs
+                .AsNoTracking()
+                .Where(job => job.Id == jobId)
+                .Select(job => job.JobCodeFile)
+                .FirstOrDefaultAsync(cancellationToken);
         }
 
         private ApplicationDbContext CreateDbContext()
@@ -1037,8 +1120,23 @@ namespace BlazorDataOrchestrator.Core
         /// <param name="fileStream">The file stream to upload</param>
         /// <param name="fileName">The original filename</param>
         /// <returns>The unique blob name stored in Job.JobCodeFile</returns>
-        public async Task<string> UploadJobPackageAsync(int jobId, Stream fileStream, string fileName)
+        public Task<string> UploadJobPackageAsync(int jobId, Stream fileStream, string fileName) =>
+            UploadJobPackageAsync(
+                jobId,
+                fileStream,
+                fileName,
+                new PackageVersionContext(PackageVersionSources.Upload));
+
+        public async Task<string> UploadJobPackageAsync(
+            int jobId,
+            Stream fileStream,
+            string fileName,
+            PackageVersionContext version)
         {
+            ArgumentNullException.ThrowIfNull(fileStream);
+            ArgumentNullException.ThrowIfNull(fileName);
+            ArgumentNullException.ThrowIfNull(version);
+
             using var context = CreateDbContext();
             await LogAsync("UploadJobPackage", $"Uploading package for Job {jobId}: {fileName}", jobId: jobId);
 
@@ -1046,14 +1144,6 @@ namespace BlazorDataOrchestrator.Core
             if (job == null)
             {
                 throw new ArgumentException($"Job {jobId} not found.");
-            }
-
-            // Delete existing package if present
-            if (!string.IsNullOrEmpty(job.JobCodeFile))
-            {
-                var existingBlob = _packageContainerClient.GetBlobClient(job.JobCodeFile);
-                await existingBlob.DeleteIfExistsAsync();
-                await LogAsync("UploadJobPackage", $"Deleted existing package: {job.JobCodeFile}", jobId: jobId);
             }
 
             // Generate unique filename: {JobId}_{Guid}_{timestamp}.nupkg
@@ -1065,9 +1155,6 @@ namespace BlazorDataOrchestrator.Core
 
             var timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss");
             var uniqueName = $"{jobId}_{Guid.NewGuid():N}_{timestamp}{extension}";
-
-            // Upload to blob
-            var blobClient = _packageContainerClient.GetBlobClient(uniqueName);
 
             // Reset stream position if possible
             if (fileStream.CanSeek)
@@ -1095,20 +1182,120 @@ namespace BlazorDataOrchestrator.Core
                     await LogAsync("UploadJobPackage", $"Created missing appsettings files: {string.Join(", ", stampResult.CreatedFiles)}", jobId: jobId);
                 }
 
-                await blobClient.UploadAsync(stampedStream, new Azure.Storage.Blobs.Models.BlobHttpHeaders
+                var sizeBytes = stampedStream.CanSeek ? stampedStream.Length : (long?)null;
+                if (_packageWriteCoordinator is null)
                 {
-                    ContentType = "application/octet-stream"
-                });
-            }
+                    throw new InvalidOperationException("Package writing is unavailable for this JobManager instance.");
+                }
 
-            // Update job record
-            job.JobCodeFile = uniqueName;
-            job.UpdatedDate = DateTime.UtcNow;
-            job.UpdatedBy = "System";
-            await context.SaveChangesAsync();
+                await _packageWriteCoordinator.WriteAsync(
+                    jobId,
+                    job.JobCodeFile,
+                    uniqueName,
+                    stampedStream,
+                    fileName,
+                    sizeBytes,
+                    version,
+                    KeepPackageHistory,
+                    MaxPackageVersionsPerJob);
+            }
 
             await LogAsync("UploadJobPackage", $"Package uploaded: {uniqueName}", jobId: jobId);
             return uniqueName;
+        }
+
+        public async Task<IReadOnlyList<JobPackageVersion>> GetPackageVersionsAsync(
+            int jobId,
+            CancellationToken ct = default) =>
+            _packageVersionStore is null
+                ? []
+                : await _packageVersionStore.ListAsync(jobId, ct);
+
+        public async Task<PackageVersionDownload?> DownloadPackageVersionAsync(
+            int jobId,
+            string versionId,
+            CancellationToken ct = default)
+        {
+            if (!JobPackageVersionStore.IsValidVersionId(versionId) || _packageVersionStore is null)
+            {
+                return null;
+            }
+
+            var version = await _packageVersionStore.GetAsync(jobId, versionId, ct);
+            if (version is null)
+            {
+                return null;
+            }
+
+            var blob = _packageContainerClient.GetBlobClient(version.BlobName);
+            if (!await blob.ExistsAsync(ct))
+            {
+                return null;
+            }
+
+            var content = new MemoryStream();
+            try
+            {
+                await blob.DownloadToAsync(content, ct);
+                content.Position = 0;
+                return new PackageVersionDownload(version, content);
+            }
+            catch
+            {
+                await content.DisposeAsync();
+                throw;
+            }
+        }
+
+        public async Task<string> RevertJobPackageAsync(
+            int jobId,
+            string versionId,
+            PackageVersionContext version,
+            CancellationToken ct = default)
+        {
+            ArgumentNullException.ThrowIfNull(version);
+            if (!JobPackageVersionStore.IsValidVersionId(versionId))
+            {
+                throw new ArgumentException("Invalid package version id.", nameof(versionId));
+            }
+
+            if (_packageVersionStore is null)
+            {
+                throw new KeyNotFoundException($"Package version {versionId} was not found.");
+            }
+
+            var storedVersion = await _packageVersionStore.GetAsync(jobId, versionId, ct);
+            if (storedVersion is null)
+            {
+                throw new KeyNotFoundException($"Package version {versionId} was not found.");
+            }
+
+            var currentBlob = await ReadJobCodeFileFreshAsync(jobId, ct);
+            if (string.Equals(currentBlob, storedVersion.BlobName, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("The selected package version is already current.");
+            }
+
+            var download = await DownloadPackageVersionAsync(jobId, versionId, ct);
+            if (download is null)
+            {
+                throw new FileNotFoundException(
+                    $"The package blob for version {versionId} no longer exists.",
+                    storedVersion.BlobName);
+            }
+
+            await using (download.Content)
+            {
+                return await UploadJobPackageAsync(
+                    jobId,
+                    download.Content,
+                    storedVersion.OriginalFileName,
+                    version with
+                    {
+                        Source = PackageVersionSources.Revert,
+                        RevertedFromVersionId = versionId
+                    });
+            }
         }
 
         /// <summary>
@@ -1600,19 +1787,9 @@ namespace BlazorDataOrchestrator.Core
         /// </summary>
         /// <param name="jobId">The job ID</param>
         /// <param name="codeFileName">The new code file name (blob name)</param>
-        public async Task UpdateJobCodeFileAsync(int jobId, string codeFileName)
-        {
-            using var context = CreateDbContext();
-            var job = await context.Jobs.FirstOrDefaultAsync(j => j.Id == jobId);
-            if (job != null)
-            {
-                job.JobCodeFile = codeFileName;
-                job.UpdatedDate = DateTime.UtcNow;
-                job.UpdatedBy = "System";
-                await context.SaveChangesAsync();
-                await LogAsync("UpdateJobCodeFile", $"Updated JobCodeFile to {codeFileName}", jobId: jobId);
-            }
-        }
+        [Obsolete("Use UploadJobPackageAsync; direct pointer writes break package version pruning.")]
+        public Task UpdateJobCodeFileAsync(int jobId, string codeFileName) =>
+            throw new NotSupportedException("Direct JobCodeFile updates are not supported. Use UploadJobPackageAsync.");
 
         // #13 Read Packaged AppSettings
         /// <summary>

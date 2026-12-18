@@ -123,6 +123,7 @@ public class JobService
         job.UpdatedBy = "System";
         
         _dbContext.Jobs.Update(job);
+        _dbContext.Entry(job).Property(j => j.JobCodeFile).IsModified = false;
         await _dbContext.SaveChangesAsync();
         
         _logger.LogInformation("Updated job '{JobName}' with ID {JobId}", job.JobName, job.Id);

@@ -3,6 +3,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.Claims;
 using Azure.Data.Tables;
+using BlazorDataOrchestrator.Core.Services;
 using BlazorOrchestrator.Web.Data.Data;
 using BlazorOrchestrator.Web.Services;
 using BlazorOrchestrator.Web.Services.Community;
@@ -26,6 +27,7 @@ public class CommunityImportServiceTests
         var codeChangeLog = new RecordingCodeChangeLogService();
         var packageUploadCount = 0;
         var uploadFileName = "";
+        PackageVersionContext? uploadContext = null;
         var blobName = "42_stored-package.nupkg";
 
         var service = CreateService(
@@ -33,11 +35,15 @@ public class CommunityImportServiceTests
             jobService,
             codeChangeLog,
             packageBytes,
-            (jobId, stream, fileName) =>
+            async (jobId, stream, fileName, context) =>
             {
                 packageUploadCount++;
                 uploadFileName = fileName;
-                return Task.FromResult(blobName);
+                uploadContext = context;
+                var uploadedJob = await db.Jobs.SingleAsync(job => job.Id == jobId);
+                uploadedJob.JobCodeFile = blobName;
+                await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+                return blobName;
             });
 
         var result = await service.ImportAsync(
@@ -47,6 +53,11 @@ public class CommunityImportServiceTests
         Assert.True(result.Succeeded);
         Assert.Equal(1, packageUploadCount);
         Assert.Equal("Acme.Job.2.4.1.nupkg", uploadFileName);
+        Assert.NotNull(uploadContext);
+        Assert.Equal(PackageVersionSources.CommunityImport, uploadContext.Source);
+        Assert.Equal("user-42", uploadContext.UserId);
+        Assert.Equal("Test User", uploadContext.UserName);
+        Assert.Equal("Imported community package Acme.Job v2.4.1.", uploadContext.Note);
 
         var job = Assert.Single(db.Jobs);
         Assert.Equal(job.Id, result.JobId);
@@ -54,13 +65,6 @@ public class CommunityImportServiceTests
         Assert.False(job.JobEnabled);
         Assert.False(job.JobQueued);
 
-        var packageEvent = Assert.Single(codeChangeLog.Events);
-        Assert.Equal(job.Id, packageEvent.JobId);
-        Assert.Equal(CodeChangeLogService.ChangeTypeCommunityImport, packageEvent.ChangeType);
-        Assert.Equal("Acme.Job.2.4.1.nupkg", packageEvent.FileName);
-        Assert.Contains("Acme.Job", packageEvent.Summary);
-        Assert.Contains("v2.4.1", packageEvent.Summary);
-        Assert.Contains(blobName, packageEvent.Summary);
         Assert.Equal(1, clientState.SuccessfulInstallRecords);
     }
 
@@ -77,42 +81,15 @@ public class CommunityImportServiceTests
             jobService,
             codeChangeLog,
             packageBytes,
-            (_, _, _) => throw new IOException("Storage unavailable."));
+            (_, _, _, _) => throw new IOException("Storage unavailable."));
 
         var result = await service.ImportAsync(
             CreateRequest("Acme.Job", "2.4.1"),
             TestContext.Current.CancellationToken);
 
         Assert.False(result.Succeeded);
-        Assert.Empty(codeChangeLog.Events);
         Assert.Empty(db.Jobs);
         Assert.Equal(1, clientState.FailedInstallRecords);
-    }
-
-    [Fact]
-    public async Task ImportAsync_HistoryLoggingFails_StillCreatesDisabledJob()
-    {
-        await using var db = CreateDb();
-        var packageBytes = CreatePackage();
-        var (communityClient, _) = CreateCommunityClient("Acme.Job", "2.4.1", packageBytes);
-        var jobService = new JobService(db, NullLogger<JobService>.Instance);
-        var codeChangeLog = new RecordingCodeChangeLogService(throwOnLog: true);
-        var service = CreateService(
-            communityClient,
-            jobService,
-            codeChangeLog,
-            packageBytes,
-            (_, _, _) => Task.FromResult("stored.nupkg"));
-
-        var result = await service.ImportAsync(
-            CreateRequest("Acme.Job", "2.4.1"),
-            TestContext.Current.CancellationToken);
-
-        Assert.True(result.Succeeded);
-        Assert.Single(codeChangeLog.Events);
-        var job = Assert.Single(db.Jobs);
-        Assert.False(job.JobEnabled);
-        Assert.False(job.JobQueued);
     }
 
     private static CommunityImportService CreateService(
@@ -120,7 +97,7 @@ public class CommunityImportServiceTests
         JobService jobService,
         RecordingCodeChangeLogService codeChangeLog,
         byte[] packageBytes,
-        Func<int, Stream, string, Task<string>> uploadPackageAsync) =>
+        Func<int, Stream, string, PackageVersionContext, Task<string>> uploadPackageAsync) =>
         new(
             communityClient,
             new FixedCommunitySettingsService(),
@@ -231,26 +208,14 @@ public class CommunityImportServiceTests
         }
     }
 
-    private sealed class RecordingCodeChangeLogService(bool throwOnLog = false) : CodeChangeLogService(
+    private sealed class RecordingCodeChangeLogService() : CodeChangeLogService(
         new TableServiceClient("UseDevelopmentStorage=true"),
         new UnauthenticatedStateProvider(),
         NullLogger<CodeChangeLogService>.Instance,
         new ConfigurationBuilder().Build())
     {
-        public List<PackageEvent> Events { get; } = [];
-
-        public override Task LogPackageEventAsync(
-            int jobId,
-            string changeType,
-            string fileName,
-            string summary,
-            CancellationToken cancellationToken = default)
-        {
-            Events.Add(new PackageEvent(jobId, changeType, fileName, summary));
-            return throwOnLog
-                ? Task.FromException(new InvalidOperationException("History write failed."))
-                : Task.CompletedTask;
-        }
+        public override Task<(string userId, string userName)> GetCurrentUserAsync() =>
+            Task.FromResult(("user-42", "Test User"));
     }
 
     private sealed class UnauthenticatedStateProvider : AuthenticationStateProvider
@@ -259,5 +224,4 @@ public class CommunityImportServiceTests
             Task.FromResult(new AuthenticationState(new ClaimsPrincipal(new ClaimsIdentity())));
     }
 
-    private sealed record PackageEvent(int JobId, string ChangeType, string FileName, string Summary);
 }

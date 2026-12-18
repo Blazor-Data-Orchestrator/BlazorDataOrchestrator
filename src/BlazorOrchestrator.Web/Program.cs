@@ -264,8 +264,13 @@ builder.Services.AddScoped<JobManager>(sp =>
     var blobServiceClient = sp.GetRequiredService<BlobServiceClient>();
     var queueServiceClient = sp.GetRequiredService<QueueServiceClient>();
     var tableServiceClient = sp.GetRequiredService<TableServiceClient>();
+    var config = sp.GetRequiredService<IConfiguration>();
 
-    return new JobManager(reserved.BlazorOrchestratorDb, blobServiceClient, queueServiceClient, tableServiceClient, reserved);
+    return new JobManager(reserved.BlazorOrchestratorDb, blobServiceClient, queueServiceClient, tableServiceClient, reserved)
+    {
+        KeepPackageHistory = config.GetValue("PackageHistory:Enabled", true),
+        MaxPackageVersionsPerJob = config.GetValue("PackageHistory:MaxVersionsPerJob", 20)
+    };
 });
 
 // Register code editor services

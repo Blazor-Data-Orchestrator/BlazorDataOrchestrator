@@ -27,6 +27,14 @@ public partial class JobCodeChangeLog
 
     public string Summary { get; set; }
 
+    public string PackageVersionId { get; set; }
+
+    public long? PackageSizeBytes { get; set; }
+
+    public bool IsCurrentPackage { get; set; }
+
+    public bool IsPackageVersion { get; set; }
+
     public int LinesAdded { get; set; }
 
     public int LinesRemoved { get; set; }

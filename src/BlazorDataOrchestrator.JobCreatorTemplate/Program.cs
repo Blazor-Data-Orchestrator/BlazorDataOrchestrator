@@ -89,7 +89,11 @@ namespace BlazorDataOrchestrator.JobCreatorTemplate
                 var blobConnectionString = config.GetConnectionString("blobs") ?? "";
                 var queueConnectionString = config.GetConnectionString("queues") ?? "";
                 var tableConnectionString = config.GetConnectionString("tables") ?? "";
-                return new JobManager(sqlConnectionString, blobConnectionString, queueConnectionString, tableConnectionString);
+                return new JobManager(sqlConnectionString, blobConnectionString, queueConnectionString, tableConnectionString)
+                {
+                    KeepPackageHistory = config.GetValue("PackageHistory:Enabled", true),
+                    MaxPackageVersionsPerJob = config.GetValue("PackageHistory:MaxVersionsPerJob", 20)
+                };
             });
             
             var app = builder.Build();

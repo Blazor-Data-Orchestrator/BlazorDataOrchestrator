@@ -161,6 +161,10 @@ If the wizard reports that upgrade scripts are missing, the deployment is incomp
 - Delete existing `Error_…` parameters by hand.
 - Python `log_error` now marks the run as failed.
 - Rebuild local job templates.
+- Job package versions are retained and shown in **Edit Job → Code → History**, with Administrator-only download and revert actions. Revert makes a new package version current; queued runs that have not started use the package current when the Agent processes them.
+- Retention is controlled per package-writing process by `PackageHistory:MaxVersionsPerJob` (default `20`, including the current version). Configure the Web application and local job template separately. `PackageHistory:Enabled=false` restores delete-previous/no-version behavior but does not purge versions already retained.
+- Old retained packages can contain custom API keys or secrets in appsettings. Rotating a credential does not rewrite historical packages; revoke or rotate exposed credentials and do not treat reduced retention or the kill switch as a purge.
+- Legacy `Load` snapshots are hidden from History and are no longer written. The job dialog's **Save** button now saves job details without changing the package pointer.
 
 ### Release versions
 

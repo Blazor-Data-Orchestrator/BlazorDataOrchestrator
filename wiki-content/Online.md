@@ -27,12 +27,41 @@ Give the job a name and click the `Save` button.
 
 ![create-new-job-dialog.png](images/code-tab.png)
 
-Click the `Code` tab. The `Code` tab has two modes:
+Click the `Code` tab. The `Code` tab has three modes:
 
 | Mode | Description |
 |------|-------------|
 | **Editor** | Write and edit code in the Monaco editor |
-| **Upload** | Upload a pre-built `.nupkg` file. Create this file by saving code created with the `Editor` or using the [Visual Studio](https://github.com/Blazor-Data-Orchestrator/BlazorDataOrchestrator/wiki/Visual-Studio) project. Each upload is recorded in **History** (metadata only). |
+| **Upload** | Upload a pre-built `.nupkg` or `.zip` package. Create one by saving code from the **Editor** or by using the [Visual Studio](https://github.com/Blazor-Data-Orchestrator/BlazorDataOrchestrator/wiki/Visual-Studio) project. Successful uploads create package versions in **History**. |
+| **History** | View the combined, newest-first package-version and file-snapshot history. Package rows identify the current package and provide download and, when applicable, revert actions for Administrators. |
+
+## Package Upload and History
+
+Open **Edit Job → Code → Upload** to replace the current package. Opening the editor does not add a history entry. **Save & Compile**, **Run Job Now** with edited code, Community import, and uploads from the Visual Studio job template also create a package version through the same write path.
+
+History package rows show the source, original file name, size, user (when known), and UTC creation time. They are listed with per-file snapshots, newest first, and the package referenced by the job is marked **Current**. The package that was already installed when version history was enabled becomes a **Baseline** version on the first later write, provided its blob still exists. Packages deleted before version history was enabled cannot be recovered.
+
+Administrators can:
+
+- **Download** any listed package version.
+- **Revert** to any version that is not current. Revert requires confirmation, creates a new **Revert** version, and makes that copy the current package immediately.
+
+The revert result is semantically the same package, but is not guaranteed to be byte-identical because package appsettings are processed during the new upload. A run already queued but not yet started uses the package that is current when the Agent processes it. View-only users can see history rows but cannot download, upload, edit, run, or revert job code; the download API is Administrator-only.
+
+Package-history behavior is configured separately on every process that can write packages:
+
+| Setting | Default | Behavior |
+|---------|---------|----------|
+| `PackageHistory:Enabled` | `true` | When `false`, a successful write deletes the previous package and creates no new version, matching the legacy behavior. Changing the setting does not purge existing version metadata; a legacy-mode write can delete the blob referenced by an already-retained row, making that row no longer downloadable. |
+| `PackageHistory:MaxVersionsPerJob` | `20` | Maximum version rows per job, including the current package. Values less than or equal to `0` keep all versions. The current package is never pruned. |
+
+These settings belong to the configuration of the individual writer. The Web application and the local job template can therefore have different enabled and retention settings; configure each writer that can upload for a job. When retention is applied after a write, oldest non-current versions and their blobs are pruned.
+
+Version recording and pruning are best-effort after the runnable package has been uploaded and the job pointer has been updated. A history-storage failure is logged but does not fail an otherwise successful package write, so a failed bookkeeping operation can leave a write unrecorded or delay pruning until a later write.
+
+> **Secrets and credential rotation:** retained packages are downloadable copies and can contain custom API keys or secrets in appsettings. The host-reserved connection strings are blanked during package processing, but other secrets are not removed. Rotating a key or updating the current appsettings does not rewrite or invalidate copies in old versions. Revoke or rotate exposed credentials immediately; do not rely on a package revert, the kill switch, or a change to retention as a credential purge. Lowering retention removes eligible old versions only when a configured writer later performs a write and pruning succeeds. Until then, existing versions remain available.
+
+Legacy `Load` snapshot rows are hidden from both the History list and its count, and opening the editor no longer writes new `Load` rows. The footer **Save** button in the job dialog saves job details and group assignments, but it no longer writes or changes the job's package pointer. Use an Upload, **Save & Compile**, **Run Job Now** with code changes, or Revert to intentionally replace the package.
 
 ---
 
@@ -49,7 +78,9 @@ In **Editor** mode, the `Languge` dropdown allows you to switch beteen coding in
 |------|---------|
 | `main.cs` | Primary code file with the `ExecuteJob()` entry point |
 | `appsettings.json` | Default configuration |
-| `appsettingsProduction.json` | Production configuration overrides |
+| `appsettings.Development.json` | Development configuration overrides |
+| `appsettings.Staging.json` | Staging configuration overrides |
+| `appsettings.Production.json` | Production configuration overrides |
 | `.nuspec` | NuGet package manifest with dependency declarations |
 | Additional `.cs` files | Supplementary code files |
 
@@ -59,7 +90,9 @@ In **Editor** mode, the `Languge` dropdown allows you to switch beteen coding in
 |------|---------|
 | `main.py` | Primary code file with the `execute_job()` entry point |
 | `appsettings.json` | Default configuration |
-| `appsettingsProduction.json` | Production configuration overrides |
+| `appsettings.Development.json` | Development configuration overrides |
+| `appsettings.Staging.json` | Staging configuration overrides |
+| `appsettings.Production.json` | Production configuration overrides |
 | Additional `.py` files | Supplementary code files |
 
 ---
@@ -73,14 +106,14 @@ Click **Save & Compile** to validate your code and create a deployable package:
 1. All code files are saved to the in-memory editor file storage.
 2. NuGet dependencies declared in the `.nuspec` are resolved using `dotnet restore`.
 3. Code is compiled using the Roslyn compiler.
-4. If compilation succeeds, a `.nupkg` package is created and uploaded to Azure Blob Storage.
+4. If compilation succeeds, a `.nupkg` package is created and uploaded to Azure Blob Storage. If package history is enabled, the previous package and the new package are retained as versions.
 5. If compilation fails, an error dialog displays the compiler errors with line numbers and descriptions.
 
 ### Python Validation
 
 1. Code files are saved.
 2. A syntax check is performed on the Python code.
-3. If valid, a `.nupkg` package is created and uploaded.
+3. If valid, a `.nupkg` package is created and uploaded. If package history is enabled, the write is added to History as a version.
 4. If invalid, syntax errors are displayed.
 
 ---

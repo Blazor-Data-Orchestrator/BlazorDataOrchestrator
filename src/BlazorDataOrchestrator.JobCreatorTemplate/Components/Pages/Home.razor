@@ -665,7 +665,11 @@
                             StateHasChanged();
                             
                             packageStream.Position = 0;
-                            var blobName = await activeJobManager.UploadJobPackageAsync(currentJobId, packageStream, packageFileName);
+                            var blobName = await activeJobManager.UploadJobPackageAsync(
+                                currentJobId,
+                                packageStream,
+                                packageFileName,
+                                new PackageVersionContext(PackageVersionSources.DesignerUpload));
                             
                             logOutput += $"[{DateTime.Now:HH:mm:ss}] Package uploaded as: {blobName}\n";
                             logOutput += $"[{DateTime.Now:HH:mm:ss}] Job.JobCodeFile updated for Job ID: {currentJobId}\n";

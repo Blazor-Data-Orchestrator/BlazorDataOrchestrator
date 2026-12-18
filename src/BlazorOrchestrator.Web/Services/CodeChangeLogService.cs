@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using Azure.Data.Tables;
+using BlazorDataOrchestrator.Core.Services;
 using BlazorOrchestrator.Web.Data.Data;
 using Microsoft.AspNetCore.Components.Authorization;
 
@@ -13,6 +14,7 @@ public class CodeChangeLogService
     private readonly AuthenticationStateProvider _authStateProvider;
     private readonly ILogger<CodeChangeLogService> _logger;
     private readonly IConfiguration _configuration;
+    private readonly Func<int, bool, Task<IReadOnlyList<TableEntity>>>? _snapshotQuery;
     private const string SnapshotTableName = "CodeChangeSnapshots";
     public const string ChangeTypeUpload = "Upload";
     public const string ChangeTypeCommunityImport = "CommunityImport";
@@ -27,6 +29,17 @@ public class CodeChangeLogService
         _authStateProvider = authStateProvider;
         _logger = logger;
         _configuration = configuration;
+    }
+
+    internal CodeChangeLogService(
+        TableServiceClient tableServiceClient,
+        AuthenticationStateProvider authStateProvider,
+        ILogger<CodeChangeLogService> logger,
+        IConfiguration configuration,
+        Func<int, bool, Task<IReadOnlyList<TableEntity>>> snapshotQuery)
+        : this(tableServiceClient, authStateProvider, logger, configuration)
+    {
+        _snapshotQuery = snapshotQuery;
     }
 
     public async Task LogCodeChangeAsync(
@@ -89,39 +102,30 @@ public class CodeChangeLogService
         }
     }
 
-    public async Task<List<JobCodeChangeLog>> GetChangeHistoryAsync(int jobId, int? take = 20, int? skip = 0)
+    public async Task<List<JobCodeChangeLog>> GetChangeHistoryAsync(
+        int jobId,
+        int? take = 20,
+        int? skip = 0,
+        IReadOnlyList<JobPackageVersion>? packageVersions = null,
+        string? currentPackageBlob = null)
     {
-        var results = new List<JobCodeChangeLog>();
+        var snapshots = new List<JobCodeChangeLog>();
         try
         {
-            var tableClient = _tableServiceClient.GetTableClient(SnapshotTableName);
-            var partitionKey = jobId.ToString();
-
-            var entities = tableClient.QueryAsync<TableEntity>(
-                filter: $"PartitionKey eq '{partitionKey}'",
-                select: new[] { "RowKey", "FileName", "ChangeType", "UserId", "UserName", "Language",
-                                "Summary", "HasSnapshot", "LinesAdded", "LinesRemoved", "ContentHash", "Timestamp" });
-
-            await foreach (var entity in entities)
+            var entities = await QuerySnapshotEntitiesAsync(jobId, metadataOnly: true);
+            foreach (var entity in entities)
             {
-                results.Add(MapEntityToChangeLog(entity, jobId));
+                if (entity.GetString("ChangeType") == "Load") continue;
+
+                snapshots.Add(MapEntityToChangeLog(entity, jobId));
             }
-
-            // Sort by CreatedDate descending (newest first)
-            results = results.OrderByDescending(r => r.CreatedDate).ToList();
-
-            // Apply skip/take
-            if (skip.HasValue && skip.Value > 0)
-                results = results.Skip(skip.Value).ToList();
-            if (take.HasValue)
-                results = results.Take(take.Value).ToList();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to get change history for job {JobId}", jobId);
         }
 
-        return results;
+        return MergeHistory(snapshots, packageVersions, currentPackageBlob, take, skip);
     }
 
     public async Task<string?> GetSnapshotContentAsync(int jobId, string rowKey)
@@ -190,29 +194,17 @@ public class CodeChangeLogService
         };
     }
 
-    public async Task<int> GetChangeCountAsync(int jobId)
+    public async Task<int> GetChangeCountAsync(int jobId, int packageVersionCount = 0)
     {
         try
         {
-            var tableClient = _tableServiceClient.GetTableClient(SnapshotTableName);
-            var partitionKey = jobId.ToString();
-            int count = 0;
-
-            var entities = tableClient.QueryAsync<TableEntity>(
-                filter: $"PartitionKey eq '{partitionKey}'",
-                select: new[] { "RowKey" });
-
-            await foreach (var _ in entities)
-            {
-                count++;
-            }
-
-            return count;
+            var entities = await QuerySnapshotEntitiesAsync(jobId, metadataOnly: false);
+            return entities.Count(entity => entity.GetString("ChangeType") != "Load") + packageVersionCount;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to get change count for job {JobId}", jobId);
-            return 0;
+            return packageVersionCount;
         }
     }
 
@@ -232,16 +224,17 @@ public class CodeChangeLogService
             {
                 var existingEntities = tableClient.QueryAsync<TableEntity>(
                     filter: $"PartitionKey eq '{partitionKey}' and FileName eq '{fileName}'",
-                    maxPerPage: 1,
                     select: new[] { "RowKey", "ContentHash" });
 
+                var existingHashes = new List<(string RowKey, string? ContentHash)>();
                 await foreach (var entity in existingEntities)
                 {
-                    if (entity.GetString("ContentHash") == contentHash)
-                    {
-                        return; // Duplicate content, skip
-                    }
-                    break; // Only check the most recent
+                    existingHashes.Add((entity.RowKey, entity.GetString("ContentHash")));
+                }
+
+                if (FindNewestHash(existingHashes) == contentHash)
+                {
+                    return;
                 }
             }
 
@@ -302,6 +295,82 @@ public class CodeChangeLogService
         };
     }
 
+    internal static JobCodeChangeLog MapPackageVersion(
+        JobPackageVersion version,
+        string? currentPackageBlob)
+    {
+        ArgumentNullException.ThrowIfNull(version);
+
+        return new JobCodeChangeLog
+        {
+            JobId = version.JobId,
+            SnapshotRowKey = string.Empty,
+            PackageVersionId = version.VersionId,
+            FileName = version.OriginalFileName,
+            ChangeType = version.Source,
+            UserId = version.UserId ?? string.Empty,
+            UserName = version.UserName ?? "Unknown",
+            HasSnapshot = false,
+            IsPackageVersion = true,
+            IsCurrentPackage = string.Equals(
+                version.BlobName,
+                currentPackageBlob,
+                StringComparison.Ordinal),
+            PackageSizeBytes = version.SizeBytes,
+            Summary = version.Note ?? string.Empty,
+            CreatedDate = version.CreatedUtc
+        };
+    }
+
+    internal static string? FindNewestHash(
+        IEnumerable<(string RowKey, string? ContentHash)> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+
+        string? newestRowKey = null;
+        string? newestHash = null;
+
+        foreach (var row in rows)
+        {
+            if (newestRowKey is null ||
+                string.CompareOrdinal(row.RowKey, newestRowKey) > 0)
+            {
+                newestRowKey = row.RowKey;
+                newestHash = row.ContentHash;
+            }
+        }
+
+        return newestHash;
+    }
+
+    internal static List<JobCodeChangeLog> MergeHistory(
+        IEnumerable<JobCodeChangeLog> snapshots,
+        IReadOnlyList<JobPackageVersion>? packageVersions,
+        string? currentPackageBlob,
+        int? take = 20,
+        int? skip = 0)
+    {
+        ArgumentNullException.ThrowIfNull(snapshots);
+
+        var results = snapshots
+            .Concat((packageVersions ?? []).Select(version =>
+                MapPackageVersion(version, currentPackageBlob)))
+            .OrderByDescending(change => change.CreatedDate)
+            .AsEnumerable();
+
+        if (skip.HasValue && skip.Value > 0)
+        {
+            results = results.Skip(skip.Value);
+        }
+
+        if (take.HasValue)
+        {
+            results = results.Take(take.Value);
+        }
+
+        return results.ToList();
+    }
+
     internal static TableEntity CreatePackageEventEntity(
         int jobId,
         string rowKey,
@@ -325,7 +394,34 @@ public class CodeChangeLogService
         };
     }
 
-    private async Task<(string userId, string userName)> GetCurrentUserAsync()
+    private async Task<IReadOnlyList<TableEntity>> QuerySnapshotEntitiesAsync(
+        int jobId,
+        bool metadataOnly)
+    {
+        if (_snapshotQuery is not null)
+        {
+            return await _snapshotQuery(jobId, metadataOnly);
+        }
+
+        var tableClient = _tableServiceClient.GetTableClient(SnapshotTableName);
+        var partitionKey = jobId.ToString();
+        var select = metadataOnly
+            ? new[] { "RowKey", "FileName", "ChangeType", "UserId", "UserName", "Language",
+                      "Summary", "HasSnapshot", "LinesAdded", "LinesRemoved", "ContentHash", "Timestamp" }
+            : new[] { "RowKey", "ChangeType" };
+        var results = new List<TableEntity>();
+
+        await foreach (var entity in tableClient.QueryAsync<TableEntity>(
+            filter: $"PartitionKey eq '{partitionKey}' and ChangeType ne 'Load'",
+            select: select))
+        {
+            results.Add(entity);
+        }
+
+        return results;
+    }
+
+    public virtual async Task<(string userId, string userName)> GetCurrentUserAsync()
     {
         try
         {
