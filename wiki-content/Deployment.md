@@ -155,6 +155,13 @@ Deploying a newer release updates the images but **does not change the database 
 
 If the wizard reports that upgrade scripts are missing, the deployment is incomplete: redeploy the release instead of continuing.
 
+#### Release notes
+
+- Job errors are no longer stored as job parameters. They remain on the Logs tab, which needs table storage.
+- Delete existing `Error_…` parameters by hand.
+- Python `log_error` now marks the run as failed.
+- Rebuild local job templates.
+
 ### Release versions
 
 Release tags match the application version: `v1.60.0` is `ApplicationVersion.Current` `01.60.00`, which is also the content of the `SQLVersion` file. A `!SQL` script is added only when the schema changes and is named after the version that introduces it (for example `01.20.00.sql`), so the newest script may be older than the release but never newer. The `release.yml` workflow builds a release when a `v*.*.*` tag is pushed: it checks these rules (`build/Check-Version.ps1`), runs the tests, pushes the three images to GHCR, and attaches `deploy-manifest.json` and `infra-snapshot.zip` (the `aspire publish` output) to the GitHub Release.

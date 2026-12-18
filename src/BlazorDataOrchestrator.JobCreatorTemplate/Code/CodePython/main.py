@@ -126,7 +126,7 @@ class JobLogger:
                 print(f"[ERROR!] Failed to log to Azure Table Storage: {e}")
     
     def log_error(self, message: str, stack_trace: str = ""):
-        """Log error to console, database, and Azure Table Storage, update job instance status."""
+        """Log error to console and Azure Table Storage, and mark the job instance failed."""
         timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         print(f"[{timestamp}] [ERROR] {message}")
         
@@ -137,18 +137,10 @@ class JobLogger:
                 
                 # Update job instance to mark as error
                 cursor.execute("""
-                    UPDATE JobInstances 
+                    UPDATE JobInstance
                     SET HasError = 1, UpdatedDate = GETUTCDATE(), UpdatedBy = 'JobExecutor'
                     WHERE Id = ?
                 """, self.job_instance_id)
-                
-                if self.job_id > 0:
-                    field_desc = f"Error_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
-                    error_message = f"{message}\n{stack_trace}" if stack_trace else message
-                    cursor.execute("""
-                        INSERT INTO JobData (JobId, JobFieldDescription, JobStringValue, CreatedDate, CreatedBy)
-                        VALUES (?, ?, ?, GETUTCDATE(), 'JobExecutor')
-                    """, self.job_id, field_desc, error_message)
                 
                 self.connection.commit()
             except Exception as e:

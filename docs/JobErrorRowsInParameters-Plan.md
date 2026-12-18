@@ -222,9 +222,9 @@ Ordered; each is one PR.
 
 - [x] **T1 — Core `LogError` stops writing `JobData`.** Remove the insert; fix both doc comments; add `JobManagerLogErrorTests`.
   *Done when:* Core tests pass, and M1 and M4 pass.
-- [ ] **T2 — Python template and generator.** Change `UPDATE JobInstances` → `UPDATE JobInstance`, remove the insert and fix the docstring in `main.py` and `DefaultPythonTemplate`; add assertions to `JobCodeEditorServiceTests`.
+- [x] **T2 — Python template and generator.** Change `UPDATE JobInstances` → `UPDATE JobInstance`, remove the insert and fix the docstring in `main.py` and `DefaultPythonTemplate`; add assertions to `JobCodeEditorServiceTests`.
   *Done when:* Web tests (including `TemplateZipTests`) pass, and M3 and M3a pass.
-- [ ] **T3 — Release note and cleanup.** Add release-note lines:
+- [x] **T3 — Release note and cleanup.** Add release-note lines:
   - "Job errors are no longer stored as job parameters. They remain on the Logs tab, which needs table storage."
   - "Delete existing `Error_…` parameters by hand."
   - "Python `log_error` now marks the run as failed."
