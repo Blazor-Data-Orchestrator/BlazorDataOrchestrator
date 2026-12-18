@@ -757,7 +757,7 @@ namespace BlazorDataOrchestrator.Core
 
         /// <summary>
         /// Logs progress for a job instance. This method is designed to be called from dynamically executed job scripts.
-        /// Logs to both the database (JobData table) and Azure Table Storage with partition key "{JobId}-{JobInstanceId}".
+        /// Writes to the console and, when a table connection string is supplied, to the JobLogs table with partition key "{JobId}-{JobInstanceId}".
         /// </summary>
         /// <param name="dbContext">The database context</param>
         /// <param name="jobInstanceId">The job instance ID</param>
@@ -809,7 +809,8 @@ namespace BlazorDataOrchestrator.Core
 
         /// <summary>
         /// Logs an error for a job instance. This method is designed to be called from dynamically executed job scripts.
-        /// Logs to both the database (JobData table) and Azure Table Storage with partition key "{JobId}-{JobInstanceId}".
+        /// Writes to the console and, when a table connection string is supplied, to the JobLogs table with partition key "{JobId}-{JobInstanceId}".
+        /// Also marks the job instance as failed.
         /// </summary>
         /// <param name="dbContext">The database context</param>
         /// <param name="jobInstanceId">The job instance ID</param>
@@ -835,20 +836,6 @@ namespace BlazorDataOrchestrator.Core
                         instance.HasError = true;
                         instance.UpdatedDate = DateTime.UtcNow;
                         instance.UpdatedBy = "JobExecutor";
-
-                        var jobData = new JobDatum
-                        {
-                            JobId = jobId,
-                            JobFieldDescription = $"Error_{DateTime.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid():N}",
-                            JobStringValue = $"{message}\n{stackTrace}",
-                            CreatedDate = DateTime.UtcNow,
-                            CreatedBy = "JobExecutor"
-                        };
-
-                        if (jobData.JobId > 0)
-                        {
-                            dbContext.JobData.Add(jobData);
-                        }
 
                         await dbContext.SaveChangesAsync();
                     }
